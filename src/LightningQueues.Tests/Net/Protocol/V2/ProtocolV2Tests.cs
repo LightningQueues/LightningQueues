@@ -252,6 +252,46 @@ public class ProtocolV2Tests : TestBase
         }
     }
 
+    public async Task v2_cancels_slow_client_cleanly()
+    {
+        using var cts = new CancellationTokenSource();
+        var serializer = new V2MessageSerializer();
+        using var env = LightningEnvironment();
+        using var store = new LmdbMessageStore(env, serializer, LmdbStorageOptions.HighPerformance());
+        store.CreateQueue("test");
+
+        var protocol = new ReceivingProtocol(store, NoSecurity.Instance, serializer, new Uri("lq.tcp://localhost"), new Logging.RecordingLogger(Console));
+        using var slowStream = new BlockingReadStream();
+        var task = protocol.ReceiveConnectionAsync(slowStream, receivedChannel: null, onQueueReceived: null, cts.Token).AsTask();
+        await slowStream.ReadStarted.WaitAsync(TimeSpan.FromSeconds(5));
+        task.IsCompleted.ShouldBeFalse();
+
+        await cts.CancelAsync();
+        await Should.ThrowAsync<OperationCanceledException>(async () => await task);
+    }
+
+    private sealed class BlockingReadStream : Stream
+    {
+        private readonly TaskCompletionSource _readStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task ReadStarted => _readStarted.Task;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            _readStarted.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            return 0;
+        }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
     private sealed class DuplexMemoryStream(Stream input, Stream output) : Stream
     {
         public override bool CanRead => true;

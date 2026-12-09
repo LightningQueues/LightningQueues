@@ -26,6 +26,7 @@ public class Queue : IDisposable, IAsyncDisposable
     private readonly Receiver _receiver;
     private readonly CancellationTokenSource _cancelOnDispose;
     private readonly ILogger _logger;
+    private readonly TimeProvider _timeProvider;
     private readonly ConcurrentDictionary<string, AsyncSignal> _incomingSignals = new(StringComparer.Ordinal);
     private readonly int _senderBatchSize;
     private long _outOfOrderEpoch;
@@ -40,7 +41,8 @@ public class Queue : IDisposable, IAsyncDisposable
     /// <param name="messageStore">The storage system for persisting messages.</param>
     /// <param name="logger">The logger for recording queue operations.</param>
     /// <param name="senderBatchSize">Maximum number of outgoing messages sent per batch.</param>
-    public Queue(Receiver receiver, Sender sender, IMessageStore messageStore, ILogger logger, int senderBatchSize = 500)
+    /// <param name="timeProvider">Optional time provider for scheduling and retries; defaults to <see cref="TimeProvider.System"/>.</param>
+    public Queue(Receiver receiver, Sender sender, IMessageStore messageStore, ILogger logger, int senderBatchSize = 500, TimeProvider? timeProvider = null)
     {
         _receiver = receiver;
         _sender = sender;
@@ -48,6 +50,7 @@ public class Queue : IDisposable, IAsyncDisposable
         _cancelOnDispose = new CancellationTokenSource();
         Store = messageStore;
         _logger = logger;
+        _timeProvider = timeProvider ?? TimeProvider.System;
         _senderBatchSize = senderBatchSize > 0 ? senderBatchSize : 500;
     }
 
@@ -96,6 +99,8 @@ public class Queue : IDisposable, IAsyncDisposable
     {
         try
         {
+            // Ensure the listening socket is bound and accepting connections before Start() returns
+            _receiver.StartListening();
             _sendingTask = StartSendingAsync(_cancelOnDispose.Token);
             _receivingTask = StartReceivingAsync(_cancelOnDispose.Token);
         }
@@ -113,7 +118,7 @@ public class Queue : IDisposable, IAsyncDisposable
     private async Task StartSendingAsync(CancellationToken token)
     {
         _logger.QueueStarting();
-        var errorPolicy = new SendingErrorPolicy(_logger, Store, _sender.FailedToSend());
+        var errorPolicy = new SendingErrorPolicy(_logger, Store, _sender.FailedToSend(), _timeProvider);
         var errorTask = errorPolicy.StartRetries(token);
 
         // Task to handle retry messages by putting them back into outgoing storage
@@ -604,26 +609,37 @@ public class Queue : IDisposable, IAsyncDisposable
     public void ReceiveLater(Message message, TimeSpan timeSpan)
     {
         _logger.QueueReceiveLater(message.Id, timeSpan);
-        _ = Task.Run(async () =>
+        if (_cancelOnDispose.IsCancellationRequested)
+            return;
+
+        // Register the timer synchronously on _timeProvider before returning so deterministic
+        // virtual clocks (and immediate shutdowns) never race with a background Task.Run startup.
+        var delay = timeSpan < TimeSpan.Zero ? TimeSpan.Zero : timeSpan;
+        var delayTask = delay == TimeSpan.Zero
+            ? Task.CompletedTask
+            : Task.Delay(delay, _timeProvider, _cancelOnDispose.Token);
+        _ = CompleteReceiveLaterAsync(delayTask, message, timeSpan);
+    }
+
+    private async Task CompleteReceiveLaterAsync(Task delayTask, Message message, TimeSpan requestedDelay)
+    {
+        try
         {
-            try
-            {
-                await Task.Delay(timeSpan, _cancelOnDispose.Token).ConfigureAwait(false);
-                if (_cancelOnDispose.IsCancellationRequested)
-                    return;
-                Store.StoreIncoming(message);
-                if (message.QueueString is { } queueName)
-                    NotifyIncoming(queueName, outOfOrder: true);
-            }
-            catch (OperationCanceledException)
-            {
-                // Expected when queue is disposed
-            }
-            catch (Exception ex)
-            {
-                _logger.QueueErrorReceiveLater(message.Id, timeSpan, ex);
-            }
-        }, _cancelOnDispose.Token);
+            await delayTask.ConfigureAwait(false);
+            if (_cancelOnDispose.IsCancellationRequested)
+                return;
+            Store.StoreIncoming(message);
+            if (message.QueueString is { } queueName)
+                NotifyIncoming(queueName, outOfOrder: true);
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected when queue is disposed
+        }
+        catch (Exception ex)
+        {
+            _logger.QueueErrorReceiveLater(message.Id, requestedDelay, ex);
+        }
     }
 
     /// <summary>
@@ -728,7 +744,7 @@ public class Queue : IDisposable, IAsyncDisposable
     /// </summary>
     public void ReceiveLater(Message message, DateTimeOffset time)
     {
-        ReceiveLater(message, time - DateTimeOffset.Now);
+        ReceiveLater(message, time - _timeProvider.GetLocalNow());
     }
 
     /// <summary>

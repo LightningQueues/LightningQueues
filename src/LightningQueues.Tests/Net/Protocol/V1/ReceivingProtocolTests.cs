@@ -133,23 +133,47 @@ public class ReceivingProtocolTests : TestBase
     {
         await ReceivingScenario(async (protocol, logger, _) =>
         {
-            var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
-            using var ms = new MemoryStream();
-            var msgs = protocol.ReceiveMessagesAsync(ms, cts.Token);
-            await DeterministicDelay(TimeSpan.FromMilliseconds(200), CancellationToken.None);
-            ms.Write(BitConverter.GetBytes(5));
-            cts.Token.IsCancellationRequested.ShouldBe(true);
+            using var cts = new CancellationTokenSource();
+            using var slowStream = new BlockingReadStream();
+            var receiveTask = protocol.ReceiveMessagesAsync(slowStream, cts.Token);
+            await slowStream.ReadStarted.WaitAsync(TimeSpan.FromSeconds(5));
+            receiveTask.IsCompleted.ShouldBeFalse();
+
+            await cts.CancelAsync();
+            await Should.ThrowAsync<OperationCanceledException>(async () => await receiveTask);
             logger.DebugMessages.ShouldBeEmpty();
         });
     }
 
+    private sealed class BlockingReadStream : Stream
+    {
+        private readonly TaskCompletionSource _readStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task ReadStarted => _readStarted.Task;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            _readStarted.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            return 0;
+        }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
     private async Task ReceivingScenario(Func<ReceivingProtocol, RecordingLogger, CancellationToken, Task> scenario)
     {
-        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var logger = new RecordingLogger(Console);
         var serializer = new MessageSerializer();
         using var env = LightningEnvironment();
-        using var store = new LmdbMessageStore(env, serializer);
+        using var store = new LmdbMessageStore(env, serializer, LmdbStorageOptions.HighPerformance());
         store.CreateQueue("test");
         var protocol = new ReceivingProtocol(store, new NoSecurity(), serializer, new Uri("lq.tcp://localhost"), logger); 
         await scenario(protocol, logger, cancellation.Token);

@@ -25,7 +25,7 @@ public class ReceiverTests : TestBase
             var listener = new TcpListener(endpoint);
             Should.Throw<SocketException>(() => listener.Start());
             await token.CancelAsync();
-            await DeterministicDelay(500, CancellationToken.None);
+            await receivingLoop.WaitAsync(TimeSpan.FromSeconds(5));
             receivingLoop.IsCompleted.ShouldBe(true);
             listener.Start();
             listener.Stop();
@@ -95,17 +95,21 @@ public class ReceiverTests : TestBase
 
     private async Task NetworkScenario(Func<IPEndPoint, SendingProtocol, Receiver, CancellationTokenSource, Task, Channel<Message>, Task> scenario, Message? expected = null)
     {
-        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-        var endpoint = new IPEndPoint(IPAddress.Loopback, PortFinder.FindPort());
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var logger = new RecordingLogger(Console);
         var serializer = new MessageSerializer();
         using var env = LightningEnvironment();
-        using var store = new LmdbMessageStore(env, serializer);
+        using var store = new LmdbMessageStore(env, serializer, LmdbStorageOptions.HighPerformance());
         store.CreateQueue("test");
         using var sendingEnv = LightningEnvironment();
-        using var sendingStore = new LmdbMessageStore(sendingEnv, serializer);
+        using var sendingStore = new LmdbMessageStore(sendingEnv, serializer, LmdbStorageOptions.HighPerformance());
         sendingStore.CreateQueue("test");
-        
+
+        // Bind port 0 synchronously on Receiver — eliminates PortFinder TOCTOU and startup sleep races
+        var protocol = new ReceivingProtocol(store, new NoSecurity(), serializer, new Uri("lq.tcp://localhost:0"), logger);
+        using var receiver = new Receiver(new IPEndPoint(IPAddress.Loopback, 0), protocol, logger);
+        var endpoint = receiver.Endpoint;
+
         if (expected.HasValue)
         {
             var expectedWithDestination = new Message(
@@ -125,14 +129,16 @@ public class ReceiverTests : TestBase
         }
 
         var sender = new SendingProtocol(sendingStore, new NoSecurity(), serializer, logger);
-        var protocol = new ReceivingProtocol(store, new NoSecurity(), serializer, 
-            new Uri($"lq.tcp://localhost:{endpoint.Port}"), logger);
-        using var receiver = new Receiver(endpoint, protocol, logger); 
         var channel = Channel.CreateUnbounded<Message>();
-        var receivingTask = Task.Factory.StartNew(() => 
-            receiver.StartReceivingAsync(channel.Writer, cancellation.Token), cancellation.Token);
-        await DeterministicDelay(50, CancellationToken.None);
-        await scenario(endpoint, sender, receiver, cancellation, receivingTask, channel);
-        await cancellation.CancelAsync();
+        var receivingTask = receiver.StartReceivingAsync(channel.Writer, cancellation.Token).AsTask();
+        try
+        {
+            await scenario(endpoint, sender, receiver, cancellation, receivingTask, channel);
+        }
+        finally
+        {
+            await cancellation.CancelAsync();
+            try { await receivingTask.WaitAsync(TimeSpan.FromSeconds(5)); } catch (OperationCanceledException) { }
+        }
     }
 }

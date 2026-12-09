@@ -77,51 +77,61 @@ public class QueueContextTests : TestBase
     
     public async Task receive_later_with_time_span_delays_processing()
     {
-        await QueueScenario(async (queue, token) =>
-        {
-            var message = NewMessage("test");
-            queue.Enqueue(message);
-            
-            var receivedContext = await queue.Receive("test", cancellationToken: token).FirstAsync(token);
-            var messageId = receivedContext.Message.Id;
-            
-            receivedContext.QueueContext.ReceiveLater(TimeSpan.FromMilliseconds(800));
-            receivedContext.QueueContext.SuccessfullyReceived(); 
-            receivedContext.QueueContext.CommitChanges();
-            
-            var store = (LmdbMessageStore)queue.Store;
-            store.PersistedIncoming("test").Any().ShouldBeFalse();
-            
-            await DeterministicDelay(1000, token);
-            
-            var delayedMessage = await queue.Receive("test", cancellationToken: token).FirstAsync(token);
-            delayedMessage.Message.Id.ShouldBe(messageId);
-        }, TimeSpan.FromSeconds(5));
+        var clock = new ManualTimeProvider();
+        await QueueScenario(
+            config => config.WithTimeProvider(clock),
+            async (queue, token) =>
+            {
+                var message = NewMessage("test");
+                queue.Enqueue(message);
+
+                var receivedContext = await queue.Receive("test", cancellationToken: token).FirstAsync(token);
+                var messageId = receivedContext.Message.Id;
+
+                receivedContext.QueueContext.ReceiveLater(TimeSpan.FromSeconds(5));
+                receivedContext.QueueContext.SuccessfullyReceived();
+                receivedContext.QueueContext.CommitChanges();
+
+                var store = (LmdbMessageStore)queue.Store;
+                store.PersistedIncoming("test").Any().ShouldBeFalse();
+
+                clock.Advance(TimeSpan.FromSeconds(4));
+                store.PersistedIncoming("test").Any().ShouldBeFalse();
+
+                clock.Advance(TimeSpan.FromSeconds(1));
+                var delayedMessage = await queue.Receive("test", cancellationToken: token).FirstAsync(token);
+                delayedMessage.Message.Id.ShouldBe(messageId);
+            });
     }
     
     public async Task receive_later_with_date_time_offset_delays_processing()
     {
-        await QueueScenario(async (queue, token) =>
-        {
-            var message = NewMessage("test");
-            queue.Enqueue(message);
-            
-            var receivedContext = await queue.Receive("test", cancellationToken: token).FirstAsync(token);
-            var messageId = receivedContext.Message.Id;
-            
-            var futureTime = DateTimeOffset.Now.AddMilliseconds(800);
-            receivedContext.QueueContext.ReceiveLater(futureTime);
-            receivedContext.QueueContext.SuccessfullyReceived(); 
-            receivedContext.QueueContext.CommitChanges();
-            
-            var store = (LmdbMessageStore)queue.Store;
-            store.PersistedIncoming("test").Any().ShouldBeFalse();
-            
-            await DeterministicDelay(1000, token);
-            
-            var delayedMessage = await queue.Receive("test", cancellationToken: token).FirstAsync(token);
-            delayedMessage.Message.Id.ShouldBe(messageId);
-        }, TimeSpan.FromSeconds(5));
+        var clock = new ManualTimeProvider();
+        await QueueScenario(
+            config => config.WithTimeProvider(clock),
+            async (queue, token) =>
+            {
+                var message = NewMessage("test");
+                queue.Enqueue(message);
+
+                var receivedContext = await queue.Receive("test", cancellationToken: token).FirstAsync(token);
+                var messageId = receivedContext.Message.Id;
+
+                var futureTime = clock.GetLocalNow().AddSeconds(5);
+                receivedContext.QueueContext.ReceiveLater(futureTime);
+                receivedContext.QueueContext.SuccessfullyReceived();
+                receivedContext.QueueContext.CommitChanges();
+
+                var store = (LmdbMessageStore)queue.Store;
+                store.PersistedIncoming("test").Any().ShouldBeFalse();
+
+                clock.Advance(TimeSpan.FromSeconds(4));
+                store.PersistedIncoming("test").Any().ShouldBeFalse();
+
+                clock.Advance(TimeSpan.FromSeconds(1));
+                var delayedMessage = await queue.Receive("test", cancellationToken: token).FirstAsync(token);
+                delayedMessage.Message.Id.ShouldBe(messageId);
+            });
     }
     
     public async Task enqueue_adds_message_to_queue()

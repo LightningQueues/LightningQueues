@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Net;
+using System.Net.Sockets;
 using LightningDB;
 using LightningQueues.Net;
 using LightningQueues.Net.Security;
@@ -28,6 +29,7 @@ public class QueueConfiguration
     private ISendingProtocol? _sendingProtocol;
     private IMessageSerializer? _serializer;
     private ILogger? _logger;
+    private TimeProvider _timeProvider = TimeProvider.System;
     private TimeSpan _timeoutBatchAfter;
     private int _senderBatchSize = 1000;
     private int _maxBatchBytes = 256 * 1024;
@@ -120,11 +122,23 @@ public class QueueConfiguration
     }
 
     /// <summary>
-    /// Configures the queue to use an automatically assigned endpoint on the local machine.
+    /// Configures the <see cref="TimeProvider"/> used for delayed message scheduling (<see cref="Queue.ReceiveLater(Message, TimeSpan)"/>)
+    /// and retry backoff timing. Defaults to <see cref="TimeProvider.System"/>.
+    /// </summary>
+    public QueueConfiguration WithTimeProvider(TimeProvider timeProvider)
+    {
+        ArgumentNullException.ThrowIfNull(timeProvider);
+        _timeProvider = timeProvider;
+        return this;
+    }
+
+    /// <summary>
+    /// Configures the queue to use an OS-assigned ephemeral loopback port (port 0),
+    /// eliminating TOCTOU port-allocation races.
     /// </summary>
     public QueueConfiguration AutomaticEndpoint()
     {
-        return ReceiveMessagesAt(new IPEndPoint(IPAddress.Loopback, PortFinder.FindPort()));
+        return ReceiveMessagesAt(new IPEndPoint(IPAddress.Loopback, 0));
     }
 
     /// <summary>
@@ -190,27 +204,47 @@ public class QueueConfiguration
         var serializer = _serializer ?? new V2MessageSerializer();
         var store = storeFactory();
 
-        var sendingProtocol = _sendingProtocol;
-        var receivingProtocol = _receivingProtocol;
-
-        if (sendingProtocol is null)
+        TcpListener? boundListener = null;
+        var effectiveEndpoint = endpoint;
+        if (endpoint.Port == 0)
         {
-            sendingProtocol = serializer.FormatVersion == 2
-                ? new V2Protocol.SendingProtocol(store, _sendingSecurity, serializer, logger)
-                : new V1Protocol.SendingProtocol(store, _sendingSecurity, serializer, logger);
+            boundListener = new TcpListener(endpoint);
+            boundListener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+            boundListener.Start();
+            effectiveEndpoint = (IPEndPoint)boundListener.LocalEndpoint;
         }
 
-        if (receivingProtocol is null)
+        try
         {
-            var receivingUri = new Uri($"lq.tcp://{endpoint}");
-            receivingProtocol = serializer.FormatVersion == 2
-                ? new V2Protocol.ReceivingProtocol(store, _receivingSecurity, serializer, receivingUri, logger)
-                : new V1Protocol.ReceivingProtocol(store, _receivingSecurity, serializer, receivingUri, logger);
-        }
+            var sendingProtocol = _sendingProtocol;
+            var receivingProtocol = _receivingProtocol;
 
-        var receiver = new Receiver(endpoint, receivingProtocol, logger);
-        var sender = new Sender(sendingProtocol, serializer, logger, _timeoutBatchAfter, _maxBatchBytes, _maxInFlightBatches);
-        return new Queue(receiver, sender, store, logger, _senderBatchSize);
+            if (sendingProtocol is null)
+            {
+                sendingProtocol = serializer.FormatVersion == 2
+                    ? new V2Protocol.SendingProtocol(store, _sendingSecurity, serializer, logger)
+                    : new V1Protocol.SendingProtocol(store, _sendingSecurity, serializer, logger);
+            }
+
+            if (receivingProtocol is null)
+            {
+                var receivingUri = new Uri($"lq.tcp://{effectiveEndpoint}");
+                receivingProtocol = serializer.FormatVersion == 2
+                    ? new V2Protocol.ReceivingProtocol(store, _receivingSecurity, serializer, receivingUri, logger)
+                    : new V1Protocol.ReceivingProtocol(store, _receivingSecurity, serializer, receivingUri, logger);
+            }
+
+            var receiver = boundListener is not null
+                ? new Receiver(boundListener, receivingProtocol, logger)
+                : new Receiver(effectiveEndpoint, receivingProtocol, logger);
+            var sender = new Sender(sendingProtocol, serializer, logger, _timeoutBatchAfter, _maxBatchBytes, _maxInFlightBatches);
+            return new Queue(receiver, sender, store, logger, _senderBatchSize, _timeProvider);
+        }
+        catch
+        {
+            boundListener?.Stop();
+            throw;
+        }
     }
 
     /// <summary>

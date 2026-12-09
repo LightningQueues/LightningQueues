@@ -48,9 +48,10 @@ public class IncomingMessageTests : TestBase
                 //crash
             }
 
+            var storePath = store.Path;
             store.Dispose();
-            using var env = LightningEnvironment();
-            using var store2 = new LmdbMessageStore(env, new MessageSerializer());
+            using var env = LightningEnvironment(storePath);
+            using var store2 = new LmdbMessageStore(env, new MessageSerializer(), LmdbStorageOptions.HighPerformance());
             store2.CreateQueue(message.QueueString!);
             var msg = store2.GetMessage(message.QueueString!, message.Id);
             msg.ShouldBeNull();

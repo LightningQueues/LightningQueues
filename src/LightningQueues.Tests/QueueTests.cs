@@ -1,5 +1,7 @@
 ﻿using System;
 using System.Linq;
+using System.Net;
+using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 using LightningQueues.Logging;
@@ -13,28 +15,75 @@ public class QueueTests : TestBase
 {
     public async Task receive_at_a_later_time()
     {
-        await QueueScenario(async (queue, token) =>
-        {
-            queue.ReceiveLater(NewMessage("test"), TimeSpan.FromSeconds(1));
-            var receiveTask = queue.Receive("test", cancellationToken: token).FirstAsync(token).AsTask();
-            await DeterministicDelay(100, token);
-            receiveTask.IsCompleted.ShouldBeFalse();
-            var received = await receiveTask.WaitAsync(TimeSpan.FromSeconds(5), token);
-            received.ShouldNotBeNull();
-        }, TimeSpan.FromSeconds(10));
+        var clock = new ManualTimeProvider();
+        await QueueScenario(
+            config => config.WithTimeProvider(clock),
+            async (queue, token) =>
+            {
+                var expected = NewMessage("test");
+                queue.ReceiveLater(expected, TimeSpan.FromSeconds(5));
+                var receiveTask = queue.Receive("test", cancellationToken: token).FirstAsync(token).AsTask();
+
+                clock.Advance(TimeSpan.FromSeconds(4));
+                await Task.Yield();
+                receiveTask.IsCompleted.ShouldBeFalse();
+
+                clock.Advance(TimeSpan.FromSeconds(1));
+                var received = await receiveTask.WaitAsync(TimeSpan.FromSeconds(5), token);
+                received.Message.Id.ShouldBe(expected.Id);
+            });
     }
 
     public async Task receive_at_a_specified_time()
     {
-        await QueueScenario(async (queue, token) =>
-        {
-            queue.ReceiveLater(NewMessage("test"), DateTimeOffset.Now.AddSeconds(1));
-            var receiveTask = queue.Receive("test", cancellationToken: token).FirstAsync(token).AsTask();
-            await DeterministicDelay(100, token);
-            receiveTask.IsCompleted.ShouldBeFalse();
-            var received = await receiveTask.WaitAsync(TimeSpan.FromSeconds(5), token);
-            received.ShouldNotBeNull();
-        }, TimeSpan.FromSeconds(10));
+        var clock = new ManualTimeProvider();
+        await QueueScenario(
+            config => config.WithTimeProvider(clock),
+            async (queue, token) =>
+            {
+                var expected = NewMessage("test");
+                queue.ReceiveLater(expected, clock.GetLocalNow().AddSeconds(5));
+                var receiveTask = queue.Receive("test", cancellationToken: token).FirstAsync(token).AsTask();
+
+                clock.Advance(TimeSpan.FromSeconds(4));
+                await Task.Yield();
+                receiveTask.IsCompleted.ShouldBeFalse();
+
+                clock.Advance(TimeSpan.FromSeconds(1));
+                var received = await receiveTask.WaitAsync(TimeSpan.FromSeconds(5), token);
+                received.Message.Id.ShouldBe(expected.Id);
+            });
+    }
+
+    public async Task receive_later_with_past_time_delivers_immediately()
+    {
+        var clock = new ManualTimeProvider();
+        await QueueScenario(
+            config => config.WithTimeProvider(clock),
+            async (queue, token) =>
+            {
+                var expected = NewMessage("test");
+                queue.ReceiveLater(expected, clock.GetLocalNow().AddSeconds(-10));
+                var received = await queue.Receive("test", cancellationToken: token).FirstAsync(token).AsTask()
+                    .WaitAsync(TimeSpan.FromSeconds(5), token);
+                received.Message.Id.ShouldBe(expected.Id);
+            });
+    }
+
+    public async Task automatic_endpoint_binds_port_zero_before_start_and_accepts_immediately()
+    {
+        using var queue = new QueueConfiguration()
+            .WithDefaultsForTest(Console)
+            .BuildQueue();
+        queue.CreateQueue("test");
+        queue.Endpoint.Port.ShouldBeGreaterThan(0);
+
+        queue.Start();
+
+        // Socket must already be listening immediately after Start() returns — no delay needed
+        using var client = new TcpClient();
+        await client.ConnectAsync(queue.Endpoint.Address, queue.Endpoint.Port);
+        client.Connected.ShouldBeTrue();
     }
 
     public async Task enqueue_a_message()
@@ -108,14 +157,15 @@ public class QueueTests : TestBase
     public async Task can_start_two_instances_for_IIS_stop_and_start()
     {
         //This shows that the port doesn't have an exclusive lock, and that lmdb itself can have multiple instances
-        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         var serializer = new MessageSerializer();
         using var env = LightningEnvironment();
-        using var store = new LmdbMessageStore(env, serializer);
+        using var store = new LmdbMessageStore(env, serializer, LmdbStorageOptions.HighPerformance());
+        var sharedPort = PortFinder.FindPort();
         var queueConfiguration = new QueueConfiguration();
         queueConfiguration.WithDefaults();
         queueConfiguration.LogWith(new RecordingLogger(Console));
-        queueConfiguration.AutomaticEndpoint();
+        queueConfiguration.ReceiveMessagesAt(new IPEndPoint(IPAddress.Loopback, sharedPort));
         queueConfiguration.SerializeWith(serializer);
         queueConfiguration.StoreMessagesWith(() => store);
         using var queue = queueConfiguration.BuildQueue();
@@ -124,6 +174,8 @@ public class QueueTests : TestBase
         queue.Start();
         queue2.CreateQueue("test");
         queue2.Start();
+        queue.Endpoint.Port.ShouldBe(sharedPort);
+        queue2.Endpoint.Port.ShouldBe(sharedPort);
         await cancellation.CancelAsync();
     }
     

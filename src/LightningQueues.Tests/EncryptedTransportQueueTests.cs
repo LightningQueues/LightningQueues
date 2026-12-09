@@ -19,13 +19,12 @@ public class EncryptedTransportQueueTests : TestBase
                 queue: "test",
                 destinationUri: $"lq.tcp://localhost:{queue.Endpoint.Port}"
             );
-            await DeterministicDelay(100, token);
             queue.Send(message);
             var received = await queue.Receive("test", cancellationToken: token)
                 .FirstAsync(token);
             received.ShouldNotBeNull();
             received.Message.QueueString.ShouldBe(message.QueueString);
             received.Message.DataArray.ShouldBe(message.DataArray);
-        }, TimeSpan.FromSeconds(5));
+        }, TimeSpan.FromSeconds(10));
     }
 }

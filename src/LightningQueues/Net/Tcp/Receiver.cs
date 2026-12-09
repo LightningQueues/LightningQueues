@@ -16,6 +16,8 @@ public class Receiver : IDisposable
     private readonly IReceivingProtocol _protocol;
     private readonly ILogger _logger;
     private readonly int _maxConcurrentConnections;
+    private readonly Lock _listenLock = new();
+    private bool _listening;
     private bool _disposed;
 
     public Receiver(IPEndPoint endpoint, IReceivingProtocol protocol, ILogger logger, int maxConcurrentConnections = 128)
@@ -26,9 +28,37 @@ public class Receiver : IDisposable
         _maxConcurrentConnections = maxConcurrentConnections;
         _listener = new TcpListener(Endpoint);
         _listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+        if (endpoint.Port == 0)
+            StartListening();
     }
 
-    public IPEndPoint Endpoint { get; }
+    internal Receiver(TcpListener boundListener, IReceivingProtocol protocol, ILogger logger, int maxConcurrentConnections = 128)
+    {
+        _listener = boundListener;
+        Endpoint = (IPEndPoint)boundListener.LocalEndpoint;
+        _protocol = protocol;
+        _logger = logger;
+        _maxConcurrentConnections = maxConcurrentConnections;
+        _listening = true;
+    }
+
+    public IPEndPoint Endpoint { get; private set; }
+
+    /// <summary>
+    /// Synchronously binds and starts the underlying listening socket (idempotent).
+    /// When configured with port 0, updates <see cref="Endpoint"/> with the OS-assigned port.
+    /// </summary>
+    public void StartListening()
+    {
+        lock (_listenLock)
+        {
+            if (_listening || _disposed)
+                return;
+            _listener.Start();
+            Endpoint = (IPEndPoint)_listener.LocalEndpoint;
+            _listening = true;
+        }
+    }
 
     public ValueTask StartReceivingAsync(ChannelWriter<Message> receivedChannel, CancellationToken cancellationToken = default)
     {
@@ -45,7 +75,7 @@ public class Receiver : IDisposable
         Action<string>? onQueueReceived,
         CancellationToken cancellationToken)
     {
-        _listener.Start();
+        StartListening();
         var activeConnections = new ConcurrentDictionary<Task, byte>();
         using var connectionSlots = new SemaphoreSlim(_maxConcurrentConnections, _maxConcurrentConnections);
 
