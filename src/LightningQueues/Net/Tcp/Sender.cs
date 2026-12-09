@@ -48,6 +48,25 @@ public class Sender : IDisposable
     private readonly Dictionary<string, EndpointGroupBucket> _multiBuckets = new(StringComparer.Ordinal);
     private readonly List<EndpointGroupBucket> _activeBuckets = new(8);
     private readonly List<Task> _multiTasks = new(8);
+    private readonly Dictionary<string, EndpointFanOutWorker> _fanOutWorkers = new(StringComparer.Ordinal);
+    private readonly List<EndpointFanOutWorker> _fanOutWorkerList = new(8);
+    private readonly ConcurrentQueue<AckScratch> _ackScratchPool = new();
+
+    private sealed class AckScratch(int capacity)
+    {
+        public readonly List<PooledOutgoingGroup> Groups = new(capacity);
+        public readonly ReadOnlyMemory<byte>[] IdBatches = new ReadOnlyMemory<byte>[capacity];
+    }
+
+    private AckScratch RentAckScratch()
+        => _ackScratchPool.TryDequeue(out var scratch) ? scratch : new AckScratch(_maxInFlightBatches);
+
+    private void ReturnAckScratch(AckScratch scratch)
+    {
+        scratch.Groups.Clear();
+        Array.Clear(scratch.IdBatches);
+        _ackScratchPool.Enqueue(scratch);
+    }
 
     private sealed class EndpointGroupBucket(CachedEndpointInfo info)
     {
@@ -534,8 +553,10 @@ public class Sender : IDisposable
         int batchSize,
         CancellationToken shutdownToken)
     {
-        var workers = new Dictionary<string, EndpointFanOutWorker>(StringComparer.Ordinal);
-        var workerList = new List<EndpointFanOutWorker>(8);
+        var workers = _fanOutWorkers;
+        var workerList = _fanOutWorkerList;
+        workers.Clear();
+        workerList.Clear();
 
         async ValueTask DispatchGroupAsync(PooledOutgoingGroup group)
         {
@@ -627,6 +648,9 @@ public class Sender : IDisposable
                 if (task is not null)
                     await task.ConfigureAwait(false);
             }
+
+            workers.Clear();
+            workerList.Clear();
         }
     }
 
@@ -681,8 +705,9 @@ public class Sender : IDisposable
             using var pipeCts = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken);
             var stream = pooledClient.Stream;
             var connectionHealthy = true;
-            var ackedGroups = new List<PooledOutgoingGroup>(_maxInFlightBatches);
-            var ackedIdBatches = new ReadOnlyMemory<byte>[_maxInFlightBatches];
+            var ackScratch = RentAckScratch();
+            var ackedGroups = ackScratch.Groups;
+            var ackedIdBatches = ackScratch.IdBatches;
 
             var ackReaderTask = Task.Run(async () =>
             {
@@ -821,6 +846,7 @@ public class Sender : IDisposable
                 finally
                 {
                     ArrayPool<byte>.Shared.Return(ackBuf);
+                    ReturnAckScratch(ackScratch);
                 }
             }, CancellationToken.None);
 

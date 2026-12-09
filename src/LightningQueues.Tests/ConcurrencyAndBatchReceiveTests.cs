@@ -757,4 +757,129 @@ public class ConcurrencyAndBatchReceiveTests : TestBase
             await Task.Delay(20);
         sender.Store.PersistedOutgoing().Any().ShouldBeFalse();
     }
+
+    public async Task send_async_and_successfully_received_async_coalesce_concurrent_callers_with_zero_loss()
+    {
+        using var sender = NewQueue("async_sender");
+        using var receiver = NewQueue("async_receiver");
+        var dest = $"lq.tcp://localhost:{receiver.Endpoint.Port}";
+
+        const int singleCallers = 200;
+        const int msgsPerCaller = 10;
+        const int batchCallers = 10;
+        const int msgsPerBatch = 20;
+        const int total = singleCallers * msgsPerCaller + batchCallers * msgsPerBatch;
+
+        var expected = new System.Collections.Concurrent.ConcurrentDictionary<Guid, byte>();
+        var singleSets = new Message[singleCallers][];
+        for (var c = 0; c < singleCallers; c++)
+        {
+            singleSets[c] = new Message[msgsPerCaller];
+            for (var i = 0; i < msgsPerCaller; i++)
+            {
+                var m = Message.Create(data: BitConverter.GetBytes(c * 100 + i), queue: "async_receiver", destinationUri: dest);
+                singleSets[c][i] = m;
+                expected.TryAdd(m.Id.MessageIdentifier, 0);
+            }
+        }
+
+        var batchSets = new Message[batchCallers][];
+        for (var b = 0; b < batchCallers; b++)
+        {
+            batchSets[b] = new Message[msgsPerBatch];
+            for (var i = 0; i < msgsPerBatch; i++)
+            {
+                var m = Message.Create(data: BitConverter.GetBytes(100_000 + b * 100 + i), queue: "async_receiver", destinationUri: dest);
+                batchSets[b][i] = m;
+                expected.TryAdd(m.Id.MessageIdentifier, 0);
+            }
+        }
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        // Receive using single-message Receive() + async non-blocking SuccessfullyReceivedAsync()
+        var receivedCount = 0;
+        var ackTasks = new List<Task>(total);
+        var recvTask = Task.Run(async () =>
+        {
+            await foreach (var ctx in receiver.Receive("async_receiver", pollIntervalInMilliseconds: 10, cancellationToken: cts.Token))
+            {
+                if (expected.TryRemove(ctx.Message.Id.MessageIdentifier, out _))
+                {
+                    ackTasks.Add(ctx.SuccessfullyReceivedAsync(cts.Token).AsTask());
+                    if (Interlocked.Increment(ref receivedCount) == total)
+                        break;
+                }
+            }
+            await Task.WhenAll(ackTasks);
+        }, cts.Token);
+
+        // Fire 200 concurrent async single-send tasks + 10 concurrent async batch-send tasks simultaneously!
+        var sendTasks = new List<Task>(singleCallers + batchCallers);
+        for (var c = 0; c < singleCallers; c++)
+        {
+            var msgs = singleSets[c];
+            sendTasks.Add(Task.Run(async () =>
+            {
+                for (var i = 0; i < msgs.Length; i++)
+                    await sender.SendAsync(msgs[i], cts.Token);
+            }, cts.Token));
+        }
+        for (var b = 0; b < batchCallers; b++)
+        {
+            var batch = batchSets[b];
+            sendTasks.Add(sender.SendAsync(batch.AsMemory(), cts.Token).AsTask());
+        }
+
+        await Task.WhenAll(sendTasks);
+        await recvTask;
+
+        expected.IsEmpty.ShouldBeTrue();
+        receiver.Store.PersistedIncoming("async_receiver").Any().ShouldBeFalse();
+        var dl = DateTime.UtcNow.AddSeconds(5);
+        while (sender.Store.PersistedOutgoing().Any() && DateTime.UtcNow < dl)
+            await Task.Delay(20);
+        sender.Store.PersistedOutgoing().Any().ShouldBeFalse();
+    }
+
+    public async Task store_outgoing_span_coalesces_safely_with_concurrent_writes()
+    {
+        var serializer = new V2MessageSerializer();
+        using var env = LightningEnvironment();
+        using var store = new LmdbMessageStore(env, serializer);
+
+        var prePop = Enumerable.Range(0, 64)
+            .Select(i => Message.Create(data: BitConverter.GetBytes(i), queue: "r", destinationUri: "lq.tcp://127.0.0.1:5050"))
+            .ToArray();
+        store.StoreOutgoing(prePop.AsSpan());
+        var preKey = new byte[16];
+        prePop[0].Id.MessageIdentifier.TryWriteBytes(preKey);
+
+        var tasks = new List<Task>();
+        // 8 concurrent batch StoreOutgoing(ReadOnlySpan<Message>) writers
+        for (var t = 0; t < 8; t++)
+        {
+            var tid = t;
+            tasks.Add(Task.Run(() =>
+            {
+                for (var b = 0; b < 5; b++)
+                {
+                    var batch = Enumerable.Range(0, 20)
+                        .Select(i => Message.Create(data: BitConverter.GetBytes(tid * 1000 + b * 20 + i), queue: "r", destinationUri: "lq.tcp://127.0.0.1:5050"))
+                        .ToArray();
+                    store.StoreOutgoing(batch.AsSpan());
+                }
+            }));
+        }
+        // Concurrent single-message writers + delete of the pre-populated chunk
+        tasks.Add(Task.Run(() =>
+        {
+            for (var i = 0; i < 40; i++)
+                store.StoreOutgoing(Message.Create(data: BitConverter.GetBytes(90_000 + i), queue: "r", destinationUri: "lq.tcp://127.0.0.1:5050"));
+        }));
+        tasks.Add(Task.Run(() => store.SuccessfullySentByFlatIds(preKey, 1)));
+
+        await Task.WhenAll(tasks);
+
+        store.PersistedOutgoing().Count().ShouldBe(8 * 5 * 20 + 40);
+    }
 }

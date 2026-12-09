@@ -31,7 +31,7 @@ public class QueueConfiguration
     private TimeSpan _timeoutBatchAfter;
     private int _senderBatchSize = 1000;
     private int _maxBatchBytes = 256 * 1024;
-    private int _maxInFlightBatches = 8;
+    private int _maxInFlightBatches = 16;
 
     /// <summary>
     /// Gets the message serializer used for converting messages to and from binary format.

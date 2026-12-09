@@ -35,8 +35,9 @@ public sealed class ReceivingProtocol(
     ILogger logger) : ProtocolBase(logger), IReceivingProtocol
 {
     private const int InitialReadBufferSize = 512 * 1024;
-    private const int LargeReadBufferSize = 2 * 1024 * 1024;
-    private const int MaxCoalescedFrames = 16;
+    private const int LargeReadBufferSize = 4 * 1024 * 1024;
+    private const int TlsCoalesceBufferSize = 2 * 1024 * 1024;
+    private const int MaxCoalescedFrames = 32;
 
     private readonly V2MessageSerializer? _v2Serializer = serializer as V2MessageSerializer;
     private readonly bool _isDurableSync = store is not LmdbMessageStore lmdb || lmdb.IsDurableSync;
@@ -130,38 +131,54 @@ public sealed class ReceivingProtocol(
 
                     // 3b. Durable-mode non-blocking kernel buffer drain:
                     // When LMDB commits synchronously (full fsync), pipelined frames accumulate in the TCP socket
-                    // receive buffer during each fsync. Pulling all immediately-available bytes up to 2 MB without
+                    // receive buffer during each fsync. Pulling all immediately-available bytes up to 4 MB without
                     // blocking lets Step 4 coalesce all waiting frames into ONE fsync and ONE coalesced ACK!
-                    if (_isDurableSync && securedStream is NetworkStream netStream)
+                    if (_isDurableSync)
                     {
-                        var available = netStream.Socket.Available;
-                        if (available > 0)
+                        if (securedStream is NetworkStream netStream)
                         {
-                            if (readBuf.Length < LargeReadBufferSize)
+                            var available = netStream.Socket.Available;
+                            if (available > 0)
                             {
-                                var grown = ArrayPool<byte>.Shared.Rent(LargeReadBufferSize);
-                                var unread = buffered - consumed;
-                                if (unread > 0)
-                                    Buffer.BlockCopy(readBuf, consumed, grown, 0, unread);
-                                ArrayPool<byte>.Shared.Return(readBuf);
-                                readBuf = grown;
-                                buffered = unread;
-                                consumed = 0;
-                            }
-                            else if (consumed > 0 && readBuf.Length - buffered < available)
-                            {
-                                CompactBuffer(readBuf, ref buffered, ref consumed);
-                            }
+                                if (readBuf.Length < LargeReadBufferSize)
+                                {
+                                    var grown = ArrayPool<byte>.Shared.Rent(LargeReadBufferSize);
+                                    var unread = buffered - consumed;
+                                    if (unread > 0)
+                                        Buffer.BlockCopy(readBuf, consumed, grown, 0, unread);
+                                    ArrayPool<byte>.Shared.Return(readBuf);
+                                    readBuf = grown;
+                                    buffered = unread;
+                                    consumed = 0;
+                                }
+                                else if (consumed > 0 && readBuf.Length - buffered < available)
+                                {
+                                    CompactBuffer(readBuf, ref buffered, ref consumed);
+                                }
 
-                            while (available > 0 && buffered < readBuf.Length)
-                            {
-                                var toRead = Math.Min(available, readBuf.Length - buffered);
-                                var extra = netStream.Read(readBuf.AsSpan(buffered, toRead));
-                                if (extra <= 0)
-                                    break;
-                                buffered += extra;
-                                available = netStream.Socket.Available;
+                                while (available > 0 && buffered < readBuf.Length)
+                                {
+                                    var toRead = Math.Min(available, readBuf.Length - buffered);
+                                    var extra = netStream.Read(readBuf.AsSpan(buffered, toRead));
+                                    if (extra <= 0)
+                                        break;
+                                    buffered += extra;
+                                    available = netStream.Socket.Available;
+                                }
                             }
+                        }
+                        else if (buffered == readBuf.Length && readBuf.Length < TlsCoalesceBufferSize)
+                        {
+                            // For SslStream / wrapped streams on durable stores, grow to 2 MB once readBuf saturates
+                            // so subsequent ReadAsync calls pull and coalesce multiple pipelined frames per fsync.
+                            var grown = ArrayPool<byte>.Shared.Rent(TlsCoalesceBufferSize);
+                            var unread = buffered - consumed;
+                            if (unread > 0)
+                                Buffer.BlockCopy(readBuf, consumed, grown, 0, unread);
+                            ArrayPool<byte>.Shared.Return(readBuf);
+                            readBuf = grown;
+                            buffered = unread;
+                            consumed = 0;
                         }
                     }
 

@@ -376,7 +376,7 @@ public class Queue : IDisposable, IAsyncDisposable
     public int TryProcessBatch(
         string queueName,
         MessageBatchHandler handler,
-        int maxBatchSize = 512)
+        int maxBatchSize = 4096)
     {
         ArgumentNullException.ThrowIfNull(handler);
         ArgumentOutOfRangeException.ThrowIfLessThan(maxBatchSize, 1);
@@ -436,7 +436,7 @@ public class Queue : IDisposable, IAsyncDisposable
     public async Task ProcessBatchesAsync(
         string queueName,
         MessageBatchContinueHandler handler,
-        int maxBatchSize = 512,
+        int maxBatchSize = 4096,
         int pollIntervalInMilliseconds = 200,
         CancellationToken cancellationToken = default)
     {
@@ -625,6 +625,59 @@ public class Queue : IDisposable, IAsyncDisposable
         catch (Exception ex)
         {
             _logger.QueueSendError(message.Id, ex);
+        }
+    }
+
+    /// <summary>
+    /// Durably persists a single outgoing message asynchronously without blocking a ThreadPool thread
+    /// during real-disk <c>fsync</c>, allowing hundreds of concurrent async callers to coalesce into a
+    /// single strict-ACID LMDB write transaction executed synchronously on one thread.
+    /// </summary>
+    public async ValueTask SendAsync(Message message, CancellationToken cancellationToken = default)
+    {
+        _logger.QueueSend(message.Id);
+        try
+        {
+            if (Store is LmdbMessageStore lmdbStore)
+                await lmdbStore.StoreOutgoingAsync(message, cancellationToken).ConfigureAwait(false);
+            else
+                Store.StoreOutgoing(message);
+            _sender.NotifyOutgoing();
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.QueueSendError(message.Id, ex);
+        }
+    }
+
+    /// <summary>
+    /// Durably persists a batch of outgoing messages asynchronously without blocking a ThreadPool thread
+    /// during real-disk <c>fsync</c>, coalescing with concurrent writes on a single LMDB writer thread.
+    /// </summary>
+    public async ValueTask SendAsync(ReadOnlyMemory<Message> messages, CancellationToken cancellationToken = default)
+    {
+        if (messages.IsEmpty)
+            return;
+        _logger.QueueSendBatch(messages.Length);
+        try
+        {
+            if (Store is LmdbMessageStore lmdbStore)
+                await lmdbStore.StoreOutgoingAsync(messages, cancellationToken).ConfigureAwait(false);
+            else
+                Store.StoreOutgoing(messages.Span);
+            _sender.NotifyOutgoing();
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.QueueOutgoingError(ex);
         }
     }
 

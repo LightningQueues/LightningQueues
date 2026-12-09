@@ -6,6 +6,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using LightningDB;
 using LightningDB.Native;
 using LightningQueues.Serialization;
@@ -198,6 +199,7 @@ public class LmdbMessageStore : IMessageStore
     private enum PendingWriteKind : byte
     {
         StoreOutgoingSingle,
+        StoreOutgoingBatch,
         SuccessfullySentFlatIds,
         SuccessfullySentFlatIdBatches,
         StoreRawIncomingV2Frames,
@@ -215,14 +217,29 @@ public class LmdbMessageStore : IMessageStore
         public long ExpectedGen;
         public Guid MessageId;
         public Message Message;
+        public Message[]? MessagesArray;
     }
 
     private sealed class GroupCommitBatch
     {
         public readonly ManualResetEventSlim Event = new(false);
+        public TaskCompletionSource? AsyncCompletion;
+        public LmdbMessageStore? Owner;
         public Exception? Error;
         public Dictionary<int, Exception>? PerOpErrors;
-        public int RemainingReferences = 1; // 1 for leader; incremented for each follower under _writeQueueLock
+        public int RemainingReferences = 1; // 1 for leader; incremented for each sync/async follower under _writeQueueLock
+
+        public Task GetOrCreateAsyncTask()
+        {
+            AsyncCompletion ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            return AsyncCompletion.Task;
+        }
+
+        public void Complete()
+        {
+            Event.Set();
+            AsyncCompletion?.TrySetResult();
+        }
     }
 
     private GroupCommitBatch RentGroupCommitBatch()
@@ -231,6 +248,8 @@ public class LmdbMessageStore : IMessageStore
         {
             Interlocked.Decrement(ref _groupBatchPoolCount);
             pooled.Error = null;
+            pooled.AsyncCompletion = null;
+            pooled.Owner = null;
             pooled.PerOpErrors?.Clear();
             pooled.RemainingReferences = 1;
             pooled.Event.Reset();
@@ -247,6 +266,8 @@ public class LmdbMessageStore : IMessageStore
         if (!_disposed && Volatile.Read(ref _groupBatchPoolCount) < 8)
         {
             batch.Error = null;
+            batch.AsyncCompletion = null;
+            batch.Owner = null;
             batch.PerOpErrors?.Clear();
             _groupBatchPool.Enqueue(batch);
             Interlocked.Increment(ref _groupBatchPoolCount);
@@ -254,6 +275,192 @@ public class LmdbMessageStore : IMessageStore
         }
 
         batch.Event.Dispose();
+    }
+
+    private ValueTask EnqueueAsyncCoalescedWrite(
+        PendingWriteOp op,
+        Message[]? rentedToReturn = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            if (rentedToReturn is not null)
+                System.Buffers.ArrayPool<Message>.Shared.Return(rentedToReturn, clearArray: true);
+            return ValueTask.FromCanceled(cancellationToken);
+        }
+
+        CheckDisposed();
+
+        GroupCommitBatch batchHandle;
+        Task asyncTask;
+        int opIndex;
+        bool shouldQueueLeader;
+
+        lock (_writeQueueLock)
+        {
+            opIndex = _pendingWriteOps.Count;
+            _pendingWriteOps.Add(op);
+            Volatile.Write(ref _pendingWriteCount, _pendingWriteOps.Count);
+            batchHandle = _currentWriteBatch;
+            asyncTask = batchHandle.GetOrCreateAsyncTask();
+            batchHandle.RemainingReferences++; // follower reference held until AwaitCoalescedBatchAsync finishes
+
+            if (!_writeBatchScheduled)
+            {
+                _writeBatchScheduled = true;
+                batchHandle.Owner = this;
+                shouldQueueLeader = true;
+            }
+            else
+            {
+                shouldQueueLeader = false;
+            }
+        }
+
+        if (shouldQueueLeader)
+        {
+            // Leader executes the entire LMDB write txn synchronously on ONE ThreadPool worker thread;
+            // no LMDB transaction ever crosses an await or thread boundary.
+            ThreadPool.UnsafeQueueUserWorkItem(static b => b.Owner!.RunScheduledAsyncFlush(b), batchHandle, preferLocal: false);
+        }
+
+        return AwaitCoalescedBatchAsync(batchHandle, asyncTask, opIndex, rentedToReturn);
+    }
+
+    private async ValueTask AwaitCoalescedBatchAsync(
+        GroupCommitBatch batchHandle,
+        Task asyncTask,
+        int opIndex,
+        Message[]? rentedToReturn)
+    {
+        Exception? error;
+        try
+        {
+            await asyncTask.ConfigureAwait(false);
+            error = batchHandle.Error;
+            if (error is null && batchHandle.PerOpErrors is not null)
+                batchHandle.PerOpErrors.TryGetValue(opIndex, out error);
+        }
+        finally
+        {
+            if (rentedToReturn is not null)
+                System.Buffers.ArrayPool<Message>.Shared.Return(rentedToReturn, clearArray: true);
+            ReleaseGroupCommitBatch(batchHandle);
+        }
+
+        if (error is not null)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error).Throw();
+    }
+
+    private void RunScheduledAsyncFlush(GroupCommitBatch batchHandle)
+    {
+        var completed = false;
+        try
+        {
+            FlushCoalescedWriteBatchUnderLock(batchHandle, ref completed);
+        }
+        catch (Exception ex)
+        {
+            batchHandle.Error = ex;
+        }
+        finally
+        {
+            if (!completed)
+                batchHandle.Complete();
+            ReleaseGroupCommitBatch(batchHandle);
+        }
+    }
+
+    private void FlushCoalescedWriteBatchUnderLock(GroupCommitBatch batchHandle, ref bool completed)
+    {
+        EnterWrite();
+        try
+        {
+            List<PendingWriteOp> opsToCommit;
+            List<RawV2FrameSlice> framesToCommit;
+            List<ReadOnlyMemory<byte>> memBatchesToCommit;
+            lock (_writeQueueLock)
+            {
+                opsToCommit = _pendingWriteOps;
+                _pendingWriteOps = _sparePendingWriteOps;
+                _pendingWriteOps.Clear();
+                _sparePendingWriteOps = opsToCommit;
+
+                framesToCommit = _pendingFrames;
+                _pendingFrames = _sparePendingFrames;
+                _pendingFrames.Clear();
+                _sparePendingFrames = framesToCommit;
+
+                memBatchesToCommit = _pendingMemoryBatches;
+                _pendingMemoryBatches = _sparePendingMemoryBatches;
+                _pendingMemoryBatches.Clear();
+                _sparePendingMemoryBatches = memBatchesToCommit;
+
+                Volatile.Write(ref _pendingWriteCount, 0);
+                _currentWriteBatch = RentGroupCommitBatch();
+                _writeBatchScheduled = false;
+            }
+
+            var batchCount = opsToCommit.Count;
+            var commitStartTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+            try
+            {
+                CheckDisposed();
+                ExecuteCoalescedWriteBatchOnLeaderThread(opsToCommit, framesToCommit, memBatchesToCommit, batchHandle);
+            }
+            finally
+            {
+                opsToCommit.Clear();
+                framesToCommit.Clear();
+                memBatchesToCommit.Clear();
+            }
+            var commitElapsedTicks = System.Diagnostics.Stopwatch.GetTimestamp() - commitStartTicks;
+
+            // Adaptive durable group-commit handoff:
+            // Only triggers on real-disk sync commits (commitElapsed >= 100us && !_isNoSync) when contention occurred.
+            // Completes followers BEFORE releasing _writeLock and yields while woken producers actively re-enqueue
+            // (stopping immediately after a 30us quiet window or at min(commitElapsed/2, 300us) cap), so 8..500+
+            // concurrent sync/async producers coalesce into ONE fsync instead of fragmenting into tiny solo fsyncs.
+            if (batchCount >= 2 && !_isNoSync)
+            {
+                batchHandle.Complete();
+                completed = true;
+
+                var minRealDiskTicks = System.Diagnostics.Stopwatch.Frequency / 10_000; // 100us
+                if (commitElapsedTicks >= minRealDiskTicks)
+                {
+                    var quietWindowTicks = System.Diagnostics.Stopwatch.Frequency / 33_333; // 30us
+                    var maxCapTicks = Math.Min(commitElapsedTicks / 2, System.Diagnostics.Stopwatch.Frequency / 3_333); // max 300us
+                    var now = System.Diagnostics.Stopwatch.GetTimestamp();
+                    var hardDeadline = now + maxCapTicks;
+                    var lastCount = Volatile.Read(ref _pendingWriteCount);
+                    var lastChangeTicks = now;
+
+                    while (true)
+                    {
+                        Thread.Yield();
+                        now = System.Diagnostics.Stopwatch.GetTimestamp();
+                        var curCount = Volatile.Read(ref _pendingWriteCount);
+                        if (curCount != lastCount)
+                        {
+                            lastCount = curCount;
+                            lastChangeTicks = now;
+                        }
+                        else if (curCount > 0 && now - lastChangeTicks >= quietWindowTicks)
+                        {
+                            break;
+                        }
+
+                        if (now >= hardDeadline)
+                            break;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            ExitWrite();
+        }
     }
 
     private unsafe void EnqueueOrLeadCoalescedWrite(
@@ -311,112 +518,25 @@ public class LmdbMessageStore : IMessageStore
             return;
         }
 
-        var eventSignaled = false;
+        var completed = false;
         try
         {
-            EnterWrite();
-            try
-            {
-                List<PendingWriteOp> opsToCommit;
-                List<RawV2FrameSlice> framesToCommit;
-                List<ReadOnlyMemory<byte>> memBatchesToCommit;
-                lock (_writeQueueLock)
-                {
-                    opsToCommit = _pendingWriteOps;
-                    _pendingWriteOps = _sparePendingWriteOps;
-                    _pendingWriteOps.Clear();
-                    _sparePendingWriteOps = opsToCommit;
-
-                    framesToCommit = _pendingFrames;
-                    _pendingFrames = _sparePendingFrames;
-                    _pendingFrames.Clear();
-                    _sparePendingFrames = framesToCommit;
-
-                    memBatchesToCommit = _pendingMemoryBatches;
-                    _pendingMemoryBatches = _sparePendingMemoryBatches;
-                    _pendingMemoryBatches.Clear();
-                    _sparePendingMemoryBatches = memBatchesToCommit;
-
-                    Volatile.Write(ref _pendingWriteCount, 0);
-                    _currentWriteBatch = RentGroupCommitBatch();
-                    _writeBatchScheduled = false;
-                }
-
-                var batchCount = opsToCommit.Count;
-                var commitStartTicks = System.Diagnostics.Stopwatch.GetTimestamp();
-                try
-                {
-                    CheckDisposed();
-                    ExecuteCoalescedWriteBatchOnLeaderThread(opsToCommit, framesToCommit, memBatchesToCommit, batchHandle);
-                }
-                finally
-                {
-                    opsToCommit.Clear();
-                    framesToCommit.Clear();
-                    memBatchesToCommit.Clear();
-                }
-                var commitElapsedTicks = System.Diagnostics.Stopwatch.GetTimestamp() - commitStartTicks;
-
-                // Adaptive durable group-commit handoff:
-                // Only triggers on real-disk sync commits (commitElapsed >= 100us && !_isNoSync) when contention occurred.
-                // Wakes followers BEFORE releasing _writeLock and yields while woken producers are actively re-enqueuing
-                // (stopping immediately after a 30us quiet window or at min(commitElapsed/2, 300us) cap), so 8..32+
-                // concurrent producers coalesce into ONE fsync instead of fragmenting into tiny solo fsyncs.
-                if (batchCount >= 2 && !_isNoSync)
-                {
-                    batchHandle.Event.Set();
-                    eventSignaled = true;
-
-                    var minRealDiskTicks = System.Diagnostics.Stopwatch.Frequency / 10_000; // 100us
-                    if (commitElapsedTicks >= minRealDiskTicks)
-                    {
-                        var quietWindowTicks = System.Diagnostics.Stopwatch.Frequency / 33_333; // 30us
-                        var maxCapTicks = Math.Min(commitElapsedTicks / 2, System.Diagnostics.Stopwatch.Frequency / 3_333); // max 300us
-                        var now = System.Diagnostics.Stopwatch.GetTimestamp();
-                        var hardDeadline = now + maxCapTicks;
-                        var lastCount = Volatile.Read(ref _pendingWriteCount);
-                        var lastChangeTicks = now;
-
-                        while (true)
-                        {
-                            Thread.Yield();
-                            now = System.Diagnostics.Stopwatch.GetTimestamp();
-                            var curCount = Volatile.Read(ref _pendingWriteCount);
-                            if (curCount != lastCount)
-                            {
-                                lastCount = curCount;
-                                lastChangeTicks = now;
-                            }
-                            else if (curCount > 0 && now - lastChangeTicks >= quietWindowTicks)
-                            {
-                                break;
-                            }
-
-                            if (now >= hardDeadline)
-                                break;
-                        }
-                    }
-                }
-            }
-            finally
-            {
-                ExitWrite();
-            }
+            FlushCoalescedWriteBatchUnderLock(batchHandle, ref completed);
         }
         catch (Exception ex)
         {
             batchHandle.Error = ex;
-            if (!eventSignaled)
+            if (!completed)
             {
-                batchHandle.Event.Set();
-                eventSignaled = true;
+                batchHandle.Complete();
+                completed = true;
             }
             ReleaseGroupCommitBatch(batchHandle);
             throw;
         }
 
-        if (!eventSignaled)
-            batchHandle.Event.Set();
+        if (!completed)
+            batchHandle.Complete();
 
         Exception? leaderError = batchHandle.Error;
         if (leaderError is null && batchHandle.PerOpErrors is not null)
@@ -441,7 +561,7 @@ public class LmdbMessageStore : IMessageStore
         for (var i = 0; i < count; i++)
         {
             var kind = ops[i].Kind;
-            if (kind is PendingWriteKind.StoreOutgoingSingle or PendingWriteKind.SuccessfullySentFlatIds or PendingWriteKind.SuccessfullySentFlatIdBatches)
+            if (kind is PendingWriteKind.StoreOutgoingSingle or PendingWriteKind.StoreOutgoingBatch or PendingWriteKind.SuccessfullySentFlatIds or PendingWriteKind.SuccessfullySentFlatIdBatches)
                 touchedOutgoing = true;
             else
                 touchedIncoming = true;
@@ -571,6 +691,22 @@ public class LmdbMessageStore : IMessageStore
                     ThrowIfError(Lmdb.mdb_cursor_open(txn, _outgoingDbi, out cursor));
                     V2MessageSerializer.EncodeMruCache mru = default;
                     StoreOutgoingNativeCursor(cursor, in op.Message, ref mru);
+                }
+                finally
+                {
+                    if (cursor != IntPtr.Zero)
+                        Lmdb.mdb_cursor_close(cursor);
+                }
+                break;
+            }
+            case PendingWriteKind.StoreOutgoingBatch:
+            {
+                var cursor = IntPtr.Zero;
+                try
+                {
+                    ThrowIfError(Lmdb.mdb_cursor_open(txn, _outgoingDbi, out cursor));
+                    V2MessageSerializer.EncodeMruCache mru = default;
+                    StoreOutgoingBatchSpanNativeCursor(cursor, op.MessagesArray.AsSpan(op.Offset, op.Count), ref mru);
                 }
                 finally
                 {
@@ -3641,40 +3777,209 @@ public class LmdbMessageStore : IMessageStore
         }
     }
 
+    internal ValueTask SuccessfullyReceivedByDbiAsync(uint dbi, Guid messageId, CancellationToken cancellationToken = default)
+    {
+        CheckDisposed();
+        if (cancellationToken.IsCancellationRequested)
+            return ValueTask.FromCanceled(cancellationToken);
+
+        if (_isNoSync && !Volatile.Read(ref _writeBatchScheduled) && TryEnterWrite())
+        {
+            try
+            {
+                BumpWriteGeneration();
+                ThrowIfError(Lmdb.mdb_txn_begin(_envHandle, IntPtr.Zero, TransactionBeginFlags.None, out var txn));
+                var txnFinalized = false;
+                try
+                {
+                    DeleteSingleKeyNative(txn, dbi, messageId);
+                    txnFinalized = true;
+                    ThrowIfError(Lmdb.mdb_txn_commit(txn));
+                }
+                finally
+                {
+                    if (!txnFinalized)
+                        Lmdb.mdb_txn_abort(txn);
+                }
+            }
+            finally
+            {
+                ExitWrite();
+            }
+            return ValueTask.CompletedTask;
+        }
+
+        return EnqueueAsyncCoalescedWrite(new PendingWriteOp
+        {
+            Kind = PendingWriteKind.SuccessfullyReceivedSingle,
+            Dbi = dbi,
+            MessageId = messageId
+        }, cancellationToken: cancellationToken);
+    }
+
+    public ValueTask StoreOutgoingAsync(Message message, CancellationToken cancellationToken = default)
+    {
+        CheckDisposed();
+        if (cancellationToken.IsCancellationRequested)
+            return ValueTask.FromCanceled(cancellationToken);
+
+        if (_isNoSync && !Volatile.Read(ref _writeBatchScheduled) && TryEnterWrite())
+        {
+            try
+            {
+                BumpOutgoingWriteGeneration();
+                ThrowIfError(Lmdb.mdb_txn_begin(_envHandle, IntPtr.Zero, TransactionBeginFlags.None, out var txn));
+                var txnFinalized = false;
+                var cursor = IntPtr.Zero;
+                try
+                {
+                    ThrowIfError(Lmdb.mdb_cursor_open(txn, _outgoingDbi, out cursor));
+                    V2MessageSerializer.EncodeMruCache mru = default;
+                    StoreOutgoingNativeCursor(cursor, in message, ref mru);
+                    Lmdb.mdb_cursor_close(cursor);
+                    cursor = IntPtr.Zero;
+                    txnFinalized = true;
+                    ThrowIfError(Lmdb.mdb_txn_commit(txn));
+                }
+                finally
+                {
+                    if (cursor != IntPtr.Zero)
+                        Lmdb.mdb_cursor_close(cursor);
+                    if (!txnFinalized)
+                        Lmdb.mdb_txn_abort(txn);
+                }
+            }
+            finally
+            {
+                ExitWrite();
+            }
+            return ValueTask.CompletedTask;
+        }
+
+        return EnqueueAsyncCoalescedWrite(new PendingWriteOp
+        {
+            Kind = PendingWriteKind.StoreOutgoingSingle,
+            Message = message
+        }, cancellationToken: cancellationToken);
+    }
+
+    public ValueTask StoreOutgoingAsync(ReadOnlyMemory<Message> messages, CancellationToken cancellationToken = default)
+    {
+        CheckDisposed();
+        if (messages.IsEmpty)
+            return ValueTask.CompletedTask;
+        if (cancellationToken.IsCancellationRequested)
+            return ValueTask.FromCanceled(cancellationToken);
+
+        if (_isNoSync && !Volatile.Read(ref _writeBatchScheduled) && TryEnterWrite())
+        {
+            try
+            {
+                BumpOutgoingWriteGeneration();
+                ThrowIfError(Lmdb.mdb_txn_begin(_envHandle, IntPtr.Zero, TransactionBeginFlags.None, out var txn));
+                var txnFinalized = false;
+                var cursor = IntPtr.Zero;
+                try
+                {
+                    ThrowIfError(Lmdb.mdb_cursor_open(txn, _outgoingDbi, out cursor));
+                    V2MessageSerializer.EncodeMruCache mru = default;
+                    StoreOutgoingBatchSpanNativeCursor(cursor, messages.Span, ref mru);
+                    Lmdb.mdb_cursor_close(cursor);
+                    cursor = IntPtr.Zero;
+                    txnFinalized = true;
+                    ThrowIfError(Lmdb.mdb_txn_commit(txn));
+                }
+                finally
+                {
+                    if (cursor != IntPtr.Zero)
+                        Lmdb.mdb_cursor_close(cursor);
+                    if (!txnFinalized)
+                        Lmdb.mdb_txn_abort(txn);
+                }
+            }
+            finally
+            {
+                ExitWrite();
+            }
+            return ValueTask.CompletedTask;
+        }
+
+        if (MemoryMarshal.TryGetArray(messages, out var seg) && seg.Array is not null)
+        {
+            return EnqueueAsyncCoalescedWrite(new PendingWriteOp
+            {
+                Kind = PendingWriteKind.StoreOutgoingBatch,
+                MessagesArray = seg.Array,
+                Offset = seg.Offset,
+                Count = seg.Count
+            }, cancellationToken: cancellationToken);
+        }
+
+        var rented = System.Buffers.ArrayPool<Message>.Shared.Rent(messages.Length);
+        messages.Span.CopyTo(rented);
+        return EnqueueAsyncCoalescedWrite(new PendingWriteOp
+        {
+            Kind = PendingWriteKind.StoreOutgoingBatch,
+            MessagesArray = rented,
+            Offset = 0,
+            Count = messages.Length
+        }, rentedToReturn: rented, cancellationToken: cancellationToken);
+    }
+
     public void StoreOutgoing(ReadOnlySpan<Message> messages)
     {
         CheckDisposed();
         if (messages.IsEmpty)
             return;
-        
-        EnterWrite();
-        try
+
+        if (!Volatile.Read(ref _writeBatchScheduled) && TryEnterWrite())
         {
-            BumpOutgoingWriteGeneration();
-            ThrowIfError(Lmdb.mdb_txn_begin(_envHandle, IntPtr.Zero, TransactionBeginFlags.None, out var txn));
-            var txnFinalized = false;
-            var cursor = IntPtr.Zero;
             try
             {
-                ThrowIfError(Lmdb.mdb_cursor_open(txn, _outgoingDbi, out cursor));
-                V2MessageSerializer.EncodeMruCache mru = default;
-                StoreOutgoingBatchSpanNativeCursor(cursor, messages, ref mru);
-                Lmdb.mdb_cursor_close(cursor);
-                cursor = IntPtr.Zero;
-                txnFinalized = true;
-                ThrowIfError(Lmdb.mdb_txn_commit(txn));
+                BumpOutgoingWriteGeneration();
+                ThrowIfError(Lmdb.mdb_txn_begin(_envHandle, IntPtr.Zero, TransactionBeginFlags.None, out var txn));
+                var txnFinalized = false;
+                var cursor = IntPtr.Zero;
+                try
+                {
+                    ThrowIfError(Lmdb.mdb_cursor_open(txn, _outgoingDbi, out cursor));
+                    V2MessageSerializer.EncodeMruCache mru = default;
+                    StoreOutgoingBatchSpanNativeCursor(cursor, messages, ref mru);
+                    Lmdb.mdb_cursor_close(cursor);
+                    cursor = IntPtr.Zero;
+                    txnFinalized = true;
+                    ThrowIfError(Lmdb.mdb_txn_commit(txn));
+                }
+                finally
+                {
+                    if (cursor != IntPtr.Zero)
+                        Lmdb.mdb_cursor_close(cursor);
+                    if (!txnFinalized)
+                        Lmdb.mdb_txn_abort(txn);
+                }
             }
             finally
             {
-                if (cursor != IntPtr.Zero)
-                    Lmdb.mdb_cursor_close(cursor);
-                if (!txnFinalized)
-                    Lmdb.mdb_txn_abort(txn);
+                ExitWrite();
             }
+            return;
+        }
+
+        var rented = System.Buffers.ArrayPool<Message>.Shared.Rent(messages.Length);
+        try
+        {
+            messages.CopyTo(rented);
+            EnqueueOrLeadCoalescedWrite(new PendingWriteOp
+            {
+                Kind = PendingWriteKind.StoreOutgoingBatch,
+                MessagesArray = rented,
+                Offset = 0,
+                Count = messages.Length
+            });
         }
         finally
         {
-            ExitWrite();
+            System.Buffers.ArrayPool<Message>.Shared.Return(rented, clearArray: true);
         }
     }
 

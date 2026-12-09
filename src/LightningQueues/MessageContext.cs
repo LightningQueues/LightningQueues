@@ -1,5 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
 using LightningQueues.Storage.LMDB;
 
 namespace LightningQueues;
@@ -39,6 +41,21 @@ public class MessageContext : IQueueContext
     /// Gets the queue context for the message.
     /// </summary>
     public IQueueContext QueueContext => this;
+
+    /// <summary>
+    /// Durably acknowledges this message asynchronously without blocking a ThreadPool thread
+    /// during real-disk <c>fsync</c>, coalescing concurrent acknowledgements into a single LMDB write
+    /// transaction executed synchronously on one thread.
+    /// </summary>
+    public ValueTask SuccessfullyReceivedAsync(CancellationToken cancellationToken = default)
+    {
+        _successfullyReceived = true;
+        if (_queueActions is null && _queueDbi != 0 && _queue.Store is LmdbMessageStore lmdbStore)
+            return lmdbStore.SuccessfullyReceivedByDbiAsync(_queueDbi, _message.Id.MessageIdentifier, cancellationToken);
+
+        ((IQueueContext)this).CommitChanges();
+        return ValueTask.CompletedTask;
+    }
 
     void IQueueContext.CommitChanges()
     {
