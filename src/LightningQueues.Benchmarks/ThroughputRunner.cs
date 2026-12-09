@@ -19,10 +19,25 @@ namespace LightningQueues.Benchmarks;
 /// </summary>
 public static class ThroughputRunner
 {
+    private static string _baseTempRoot = Path.Combine(Path.GetTempPath(), "lq-throughput");
+
     public static async Task RunAsync(string[] args)
     {
         var quick = args.Contains("--quick");
         var ack = !args.Contains("--no-ack");
+        var diskMode = args.Contains("--disk");
+        var diskDirIdx = Array.IndexOf(args, "--disk-dir");
+        string? customDiskDir = diskDirIdx >= 0 && diskDirIdx + 1 < args.Length ? args[diskDirIdx + 1] : null;
+        if (customDiskDir is not null)
+            diskMode = true;
+
+        if (diskMode)
+        {
+            await RunRealDiskDurableSuiteAsync(customDiskDir ?? Path.Combine(Directory.GetCurrentDirectory(), ".lq-disk-bench"), quick);
+            return;
+        }
+
+        _baseTempRoot = Path.Combine(Path.GetTempPath(), "lq-throughput");
         var ackLabel = ack ? "ack" : "no-ack";
         Console.WriteLine($"LightningQueues Throughput Harness (.NET {Environment.Version}, {Environment.ProcessorCount} cores)");
         Console.WriteLine(new string('=', 96));
@@ -151,6 +166,171 @@ public static class ThroughputRunner
             options: LmdbStorageOptions.MaxThroughput());
 
         Console.WriteLine(new string('=', 96));
+    }
+
+    private static async Task RunRealDiskDurableSuiteAsync(string diskRoot, bool quick)
+    {
+        _baseTempRoot = diskRoot;
+        Directory.CreateDirectory(diskRoot);
+        Console.WriteLine($"LightningQueues Real-Disk Strict-ACID Suite (.NET {Environment.Version}, {Environment.ProcessorCount} cores)");
+        Console.WriteLine($"Storage: {diskRoot} | LMDB Flags: Default (NoThreadLocalStorage only, full fsync, 0 message loss)");
+        Console.WriteLine(new string('=', 96));
+        Console.WriteLine($"{"Scenario",-42} | {"Msgs/sec",11} | {"MB/s",8} | {"Elapsed",9} | {"B/msg",9} | {"GC 0/1/2"}");
+        Console.WriteLine(new string('-', 96));
+
+        try
+        {
+            // 1. Strict-ACID LMDB StoreOutgoing (batch + concurrent single-send group commit)
+            RunRealDiskStoreBatchBench("Disk ACID StoreOutgoing 64B (1k/tx)", quick ? 5 : 10, 1000, 64);
+            RunRealDiskStoreBatchBench("Disk ACID StoreOutgoing 1KB (500/tx)", quick ? 5 : 10, 500, 1024);
+            RunRealDiskStoreThreadsBench("Disk ACID StoreOutgoing 16-Thread 1-msg", 16, quick ? 100 : 200, 64);
+            RunRealDiskStoreThreadsBench("Disk ACID StoreOutgoing 32-Thread 1-msg", 32, quick ? 75 : 150, 64);
+
+            // 2. Strict-ACID End-to-End BatchSend + ReceiveBatch / ProcessBatchesAsync
+            await RunEndToEndBatchReceiveAsync(
+                name: "Disk ACID E2E ReceiveBatch 64B (512)",
+                messageCount: quick ? 10_000 : 20_000,
+                payloadSize: 64,
+                options: null);
+
+            await RunEndToEndProcessBatchesAsync(
+                name: "Disk ACID E2E ProcessBatch 64B (512)",
+                messageCount: quick ? 10_000 : 20_000,
+                payloadSize: 64,
+                options: null,
+                maxBatchSize: 512);
+
+            await RunEndToEndProcessBatchesAsync(
+                name: "Disk ACID E2E ProcessBatch 64B (4096)",
+                messageCount: quick ? 20_000 : 50_000,
+                payloadSize: 64,
+                options: null,
+                maxBatchSize: 4096);
+
+            await RunEndToEndProcessBatchesAsync(
+                name: "Disk ACID E2E ProcessBatch 1KB (512)",
+                messageCount: quick ? 10_000 : 20_000,
+                payloadSize: 1024,
+                options: null,
+                maxBatchSize: 512);
+
+            await RunEndToEndProcessBatchesAsync(
+                name: "Disk ACID E2E ProcessBatch 1KB (4096)",
+                messageCount: quick ? 10_000 : 20_000,
+                payloadSize: 1024,
+                options: null,
+                maxBatchSize: 4096);
+
+            // 3. Strict-ACID Multi-Destination Fan-Out
+            await RunMultiDestinationFanOutAsync(
+                name: "Disk ACID E2E 4-Dest FanOut 64B (4096)",
+                destinationCount: 4,
+                messagesPerDestination: quick ? 5_000 : 10_000,
+                payloadSize: 64,
+                options: null,
+                maxBatchSize: 4096);
+
+            // 4. Strict-ACID Concurrent Real-Thread Producers SingleSend E2E
+            await RunConcurrentProducersAsync(
+                name: "Disk ACID E2E 16-Thread SingleSend 64B",
+                producerCount: 16,
+                messagesPerProducer: quick ? 100 : 150,
+                payloadSize: 64,
+                options: null,
+                useDedicatedThreads: true);
+
+            Console.WriteLine(new string('=', 96));
+        }
+        finally
+        {
+            try { Directory.Delete(diskRoot, true); } catch { }
+        }
+    }
+
+    private static void RunRealDiskStoreBatchBench(string name, int commits, int batchSize, int payloadSize)
+    {
+        var dir = Path.Combine(_baseTempRoot, Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            using var env = new LightningEnvironment(dir, new EnvironmentConfiguration { MapSize = 1024L * 1024 * 512, MaxDatabases = 4 });
+            using var store = new LmdbMessageStore(env, new V2MessageSerializer(), null);
+            var payload = new byte[payloadSize];
+            new Random(42).NextBytes(payload);
+            var batches = new Message[commits][];
+            for (var c = 0; c < commits; c++)
+            {
+                batches[c] = new Message[batchSize];
+                for (var i = 0; i < batchSize; i++)
+                    batches[c][i] = Message.Create(data: payload, queue: "receiver", destinationUri: "lq.tcp://127.0.0.1:5050");
+            }
+            // Warm
+            store.StoreOutgoing(Message.Create(data: payload, queue: "receiver", destinationUri: "lq.tcp://127.0.0.1:5050"));
+
+            MeasureSync(name, commits * batchSize, payloadSize, () =>
+            {
+                for (var c = 0; c < commits; c++)
+                    store.StoreOutgoing(batches[c].AsSpan());
+            });
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    private static void RunRealDiskStoreThreadsBench(string name, int threadCount, int perThread, int payloadSize)
+    {
+        var dir = Path.Combine(_baseTempRoot, Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            using var env = new LightningEnvironment(dir, new EnvironmentConfiguration { MapSize = 1024L * 1024 * 512, MaxDatabases = 4 });
+            using var store = new LmdbMessageStore(env, new V2MessageSerializer(), null);
+            var payload = new byte[payloadSize];
+            new Random(42).NextBytes(payload);
+            var perP = new Message[threadCount][];
+            for (var p = 0; p < threadCount; p++)
+            {
+                perP[p] = new Message[perThread];
+                for (var i = 0; i < perThread; i++)
+                    perP[p][i] = Message.Create(data: payload, queue: "receiver", destinationUri: "lq.tcp://127.0.0.1:5050");
+            }
+            store.StoreOutgoing(Message.Create(data: payload, queue: "receiver", destinationUri: "lq.tcp://127.0.0.1:5050"));
+
+            GC.Collect(2, GCCollectionMode.Forced, blocking: true);
+            var g0 = GC.CollectionCount(0);
+            var g1 = GC.CollectionCount(1);
+            var g2 = GC.CollectionCount(2);
+            var a0 = GC.GetTotalAllocatedBytes(precise: true);
+
+            using var barrier = new Barrier(threadCount);
+            var sw = new Stopwatch();
+            var threads = new Thread[threadCount];
+            for (var p = 0; p < threadCount; p++)
+            {
+                var idx = p;
+                var msgs = perP[p];
+                threads[p] = new Thread(() =>
+                {
+                    barrier.SignalAndWait();
+                    if (idx == 0) sw.Start();
+                    for (var i = 0; i < msgs.Length; i++)
+                        store.StoreOutgoing(msgs[i]);
+                });
+                threads[p].Start();
+            }
+            foreach (var t in threads) t.Join();
+            sw.Stop();
+
+            var a1 = GC.GetTotalAllocatedBytes(precise: true);
+            PrintRow(name, threadCount * perThread, payloadSize, sw.Elapsed, a1 - a0,
+                GC.CollectionCount(0) - g0, GC.CollectionCount(1) - g1, GC.CollectionCount(2) - g2);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
     }
 
     private static void RunSerializationBench(int count, int payloadSize)
@@ -317,7 +497,7 @@ public static class ThroughputRunner
         bool useTls,
         bool ackMessages)
     {
-        var basePath = Path.Combine(Path.GetTempPath(), "lq-throughput", Guid.NewGuid().ToString("N"));
+        var basePath = Path.Combine(_baseTempRoot, Guid.NewGuid().ToString("N"));
         var senderPath = Path.Combine(basePath, "sender");
         var receiverPath = Path.Combine(basePath, "receiver");
         Directory.CreateDirectory(senderPath);
@@ -470,7 +650,7 @@ public static class ThroughputRunner
         LmdbStorageOptions? options,
         bool poolPayloads = false)
     {
-        var basePath = Path.Combine(Path.GetTempPath(), "lq-throughput", Guid.NewGuid().ToString("N"));
+        var basePath = Path.Combine(_baseTempRoot, Guid.NewGuid().ToString("N"));
         var senderPath = Path.Combine(basePath, "sender");
         var receiverPath = Path.Combine(basePath, "receiver");
         Directory.CreateDirectory(senderPath);
@@ -562,10 +742,11 @@ public static class ThroughputRunner
         int producerCount,
         int messagesPerProducer,
         int payloadSize,
-        LmdbStorageOptions? options)
+        LmdbStorageOptions? options,
+        bool useDedicatedThreads = false)
     {
         var totalMessages = producerCount * messagesPerProducer;
-        var basePath = Path.Combine(Path.GetTempPath(), "lq-throughput", Guid.NewGuid().ToString("N"));
+        var basePath = Path.Combine(_baseTempRoot, Guid.NewGuid().ToString("N"));
         var senderPath = Path.Combine(basePath, "sender");
         var receiverPath = Path.Combine(basePath, "receiver");
         Directory.CreateDirectory(senderPath);
@@ -631,18 +812,38 @@ public static class ThroughputRunner
                 }
             }, cts.Token);
 
-            var producerTasks = new Task[producerCount];
-            for (var p = 0; p < producerCount; p++)
+            if (useDedicatedThreads)
             {
-                var msgs = perProducer[p];
-                producerTasks[p] = Task.Run(() =>
+                using var barrier = new Barrier(producerCount);
+                var threads = new Thread[producerCount];
+                for (var p = 0; p < producerCount; p++)
                 {
-                    for (var i = 0; i < msgs.Length; i++)
-                        sender.Send(msgs[i]);
-                }, cts.Token);
+                    var msgs = perProducer[p];
+                    threads[p] = new Thread(() =>
+                    {
+                        barrier.SignalAndWait();
+                        for (var i = 0; i < msgs.Length; i++)
+                            sender.Send(msgs[i]);
+                    });
+                    threads[p].Start();
+                }
+                foreach (var t in threads) t.Join();
             }
+            else
+            {
+                var producerTasks = new Task[producerCount];
+                for (var p = 0; p < producerCount; p++)
+                {
+                    var msgs = perProducer[p];
+                    producerTasks[p] = Task.Run(() =>
+                    {
+                        for (var i = 0; i < msgs.Length; i++)
+                            sender.Send(msgs[i]);
+                    }, cts.Token);
+                }
 
-            await Task.WhenAll(producerTasks);
+                await Task.WhenAll(producerTasks);
+            }
             await receiveTask;
             sw.Stop();
 
@@ -668,9 +869,10 @@ public static class ThroughputRunner
         string name,
         int messageCount,
         int payloadSize,
-        LmdbStorageOptions? options)
+        LmdbStorageOptions? options,
+        int maxBatchSize = 512)
     {
-        var basePath = Path.Combine(Path.GetTempPath(), "lq-throughput", Guid.NewGuid().ToString("N"));
+        var basePath = Path.Combine(_baseTempRoot, Guid.NewGuid().ToString("N"));
         var senderPath = Path.Combine(basePath, "sender");
         var receiverPath = Path.Combine(basePath, "receiver");
         Directory.CreateDirectory(senderPath);
@@ -698,7 +900,7 @@ public static class ThroughputRunner
         try
         {
             var (warmMsgs, warmIds) = BuildMessages(destUri, payload, 200);
-            await RunProcessBatchesPassAsync(sender, receiver, warmMsgs, warmIds);
+            await RunProcessBatchesPassAsync(sender, receiver, warmMsgs, warmIds, maxBatchSize);
 
             var (timedMsgs, timedIds) = BuildMessages(destUri, payload, messageCount);
 
@@ -709,7 +911,7 @@ public static class ThroughputRunner
             var allocBefore = GC.GetTotalAllocatedBytes(precise: true);
 
             var sw = Stopwatch.StartNew();
-            await RunProcessBatchesPassAsync(sender, receiver, timedMsgs, timedIds);
+            await RunProcessBatchesPassAsync(sender, receiver, timedMsgs, timedIds, maxBatchSize);
             sw.Stop();
 
             var allocAfter = GC.GetTotalAllocatedBytes(precise: true);
@@ -730,7 +932,7 @@ public static class ThroughputRunner
         }
     }
 
-    private static async Task RunProcessBatchesPassAsync(Queue sender, Queue receiver, Message[] messages, HashSet<Guid> expectedIds)
+    private static async Task RunProcessBatchesPassAsync(Queue sender, Queue receiver, Message[] messages, HashSet<Guid> expectedIds, int maxBatchSize = 512)
     {
         var remaining = messages.Length;
         long checksum = 0;
@@ -749,7 +951,7 @@ public static class ThroughputRunner
             }
             batch.SuccessfullyReceivedAll();
             return remaining > 0;
-        }, maxBatchSize: 512, pollIntervalInMilliseconds: 10, cancellationToken: cts.Token), cts.Token);
+        }, maxBatchSize: maxBatchSize, pollIntervalInMilliseconds: 10, cancellationToken: cts.Token), cts.Token);
 
         sender.Send(messages.AsSpan());
         await receiveTask;
@@ -761,10 +963,11 @@ public static class ThroughputRunner
         int destinationCount,
         int messagesPerDestination,
         int payloadSize,
-        LmdbStorageOptions? options)
+        LmdbStorageOptions? options,
+        int maxBatchSize = 512)
     {
         var totalMessages = destinationCount * messagesPerDestination;
-        var basePath = Path.Combine(Path.GetTempPath(), "lq-throughput", Guid.NewGuid().ToString("N"));
+        var basePath = Path.Combine(_baseTempRoot, Guid.NewGuid().ToString("N"));
         var senderPath = Path.Combine(basePath, "sender");
         Directory.CreateDirectory(senderPath);
 
@@ -842,7 +1045,7 @@ public static class ThroughputRunner
                         expected.Remove(batch[i].Id.MessageIdentifier);
                     batch.SuccessfullyReceivedAll();
                     return expected.Count > 0;
-                }, maxBatchSize: 512, pollIntervalInMilliseconds: 10, cancellationToken: cts.Token), cts.Token);
+                }, maxBatchSize: maxBatchSize, pollIntervalInMilliseconds: 10, cancellationToken: cts.Token), cts.Token);
             }
 
             for (var i = 0; i < bursts.Count; i++)

@@ -4,6 +4,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using LightningQueues.Serialization.V2;
+using LightningQueues.Storage;
 using LightningQueues.Storage.LMDB;
 using Shouldly;
 
@@ -476,6 +477,9 @@ public class ConcurrencyAndBatchReceiveTests : TestBase
 
         seen.Count.ShouldBe(total - 4);
         receiver.Store.PersistedIncoming("receiver").Any().ShouldBeFalse();
+        var outDrainDeadline = DateTime.UtcNow.AddSeconds(5);
+        while (sender.Store.PersistedOutgoing().Any() && DateTime.UtcNow < outDrainDeadline)
+            await Task.Delay(20);
         sender.Store.PersistedOutgoing().Any().ShouldBeFalse();
     }
 
@@ -507,14 +511,14 @@ public class ConcurrencyAndBatchReceiveTests : TestBase
 
     public async Task zero_copy_try_process_batch_and_process_batches_async_verify_data_and_ack()
     {
-        using var sender = NewQueue("sender");
-        using var receiver = NewQueue("receiver");
+        using var sender = NewQueue("zc_sender");
+        using var receiver = NewQueue("zc_receiver");
 
         const int total = 2000;
         var messages = Enumerable.Range(0, total)
             .Select(i => Message.Create(
                 data: BitConverter.GetBytes(i),
-                queue: "receiver",
+                queue: "zc_receiver",
                 destinationUri: $"lq.tcp://localhost:{receiver.Endpoint.Port}"))
             .ToArray();
 
@@ -526,11 +530,11 @@ public class ConcurrencyAndBatchReceiveTests : TestBase
         Message? materializedSample = null;
         while (inspectedCount == 0 && DateTime.UtcNow < deadline)
         {
-            inspectedCount = receiver.TryProcessBatch("receiver", batch =>
+            inspectedCount = receiver.TryProcessBatch("zc_receiver", batch =>
             {
                 batch.Count.ShouldBeGreaterThan(0);
                 var first = batch[0];
-                System.Text.Encoding.UTF8.GetString(first.QueueUtf8).ShouldBe("receiver");
+                System.Text.Encoding.UTF8.GetString(first.QueueUtf8).ShouldBe("zc_receiver");
                 first.DataLength.ShouldBe(4);
                 materializedSample = first.ToMessage();
                 // Intentionally do NOT call SuccessfullyReceivedAll()
@@ -546,7 +550,7 @@ public class ConcurrencyAndBatchReceiveTests : TestBase
         // Now consume all 2,000 messages via ProcessBatchesAsync with zero-copy MessageBatchView
         var receivedValues = new HashSet<int>(total);
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        await receiver.ProcessBatchesAsync("receiver", batch =>
+        await receiver.ProcessBatchesAsync("zc_receiver", batch =>
         {
             for (var i = 0; i < batch.Count; i++)
             {
@@ -559,17 +563,20 @@ public class ConcurrencyAndBatchReceiveTests : TestBase
         }, maxBatchSize: 512, pollIntervalInMilliseconds: 10, cancellationToken: cts.Token);
 
         receivedValues.Count.ShouldBe(total);
-        receiver.Store.PersistedIncoming("receiver").Any().ShouldBeFalse();
+        receiver.Store.PersistedIncoming("zc_receiver").Any().ShouldBeFalse();
+        var outDrainDeadline = DateTime.UtcNow.AddSeconds(5);
+        while (sender.Store.PersistedOutgoing().Any() && DateTime.UtcNow < outDrainDeadline)
+            await Task.Delay(20);
         sender.Store.PersistedOutgoing().Any().ShouldBeFalse();
     }
 
     public async Task pipelined_multi_destination_fan_out_delivers_all_messages_concurrently()
     {
-        using var sender = NewQueue("sender");
-        using var r0 = NewQueue("receiver");
-        using var r1 = NewQueue("receiver");
-        using var r2 = NewQueue("receiver");
-        using var r3 = NewQueue("receiver");
+        using var sender = NewQueue("fanout_sender");
+        using var r0 = NewQueue("fanout_receiver");
+        using var r1 = NewQueue("fanout_receiver");
+        using var r2 = NewQueue("fanout_receiver");
+        using var r3 = NewQueue("fanout_receiver");
         var receivers = new[] { r0, r1, r2, r3 };
 
         const int perReceiver = 1500;
@@ -587,7 +594,7 @@ public class ConcurrencyAndBatchReceiveTests : TestBase
                     var seq = round * burst + i;
                     batch[i] = Message.Create(
                         data: BitConverter.GetBytes(d * 100_000 + seq),
-                        queue: "receiver",
+                        queue: "fanout_receiver",
                         destinationUri: destUris[d]);
                 }
                 sender.Send(batch.AsSpan());
@@ -598,7 +605,7 @@ public class ConcurrencyAndBatchReceiveTests : TestBase
         var receiveTasks = receivers.Select((rec, d) => Task.Run(async () =>
         {
             var seen = new HashSet<int>(perReceiver);
-            await rec.ProcessBatchesAsync("receiver", batch =>
+            await rec.ProcessBatchesAsync("fanout_receiver", batch =>
             {
                 for (var i = 0; i < batch.Count; i++)
                     seen.Add(BitConverter.ToInt32(batch[i].Data));
@@ -614,6 +621,139 @@ public class ConcurrencyAndBatchReceiveTests : TestBase
         // Verify outgoing store drained completely
         var drainDeadline = DateTime.UtcNow.AddSeconds(5);
         while (sender.Store.PersistedOutgoing().Any() && DateTime.UtcNow < drainDeadline)
+            await Task.Delay(20);
+        sender.Store.PersistedOutgoing().Any().ShouldBeFalse();
+    }
+
+    public async Task unified_coalescer_handles_concurrent_mixed_writes_and_isolates_errors()
+    {
+        var serializer = new V2MessageSerializer();
+        using var env = LightningEnvironment();
+        using var store = new LmdbMessageStore(env, serializer);
+        store.CreateQueue("good");
+
+        // Pre-populate 100 messages to delete concurrently while new frames & outgoing messages are written
+        var toDelete = Enumerable.Range(0, 100)
+            .Select(i => Message.Create(data: BitConverter.GetBytes(i), queue: "good"))
+            .ToArray();
+        store.StoreIncoming(toDelete);
+
+        // Build one valid V2 raw frame and one invalid V2 raw frame targeting a missing queue
+        static RawV2FrameSlice MakeFrame(string queueName, int count, int startVal)
+        {
+            var msgs = Enumerable.Range(startVal, count)
+                .Select(i => Message.Create(data: BitConverter.GetBytes(i), queue: queueName))
+                .ToArray();
+            var totalBytes = msgs.Sum(m => V2MessageSerializer.GetSerializedSize(in m));
+            var buf = new byte[totalBytes];
+            var pos = 0;
+            for (var i = 0; i < msgs.Length; i++)
+                pos += V2MessageSerializer.WriteMessage(buf.AsSpan(pos), in msgs[i]);
+            return new RawV2FrameSlice(buf, 0, totalBytes, count, allSameQueue: true);
+        }
+
+        var goodFrames = Enumerable.Range(0, 8).Select(i => MakeFrame("good", 20, 1000 + i * 100)).ToArray();
+        var badFrame = MakeFrame("does-not-exist", 2, 9999);
+        var badThrew = 0;
+
+        var tasks = new List<Task>();
+        // Concurrent incoming frame writes (valid)
+        for (var i = 0; i < goodFrames.Length; i++)
+        {
+            var frame = goodFrames[i];
+            tasks.Add(Task.Run(() => store.StoreRawIncomingV2Frames([frame], serializer)));
+        }
+        // Concurrent incoming frame write targeting non-existent queue (must throw ONLY for itself!)
+        tasks.Add(Task.Run(() =>
+        {
+            try
+            {
+                store.StoreRawIncomingV2Frames([badFrame], serializer);
+            }
+            catch (QueueDoesNotExistException)
+            {
+                Interlocked.Increment(ref badThrew);
+            }
+        }));
+        // Concurrent individual deletes of pre-populated messages
+        tasks.Add(Task.Run(() =>
+        {
+            for (var i = 0; i < toDelete.Length; i++)
+                store.SuccessfullyReceived(toDelete[i]);
+        }));
+        // Concurrent outgoing single-message sends
+        for (var t = 0; t < 4; t++)
+        {
+            var tid = t;
+            tasks.Add(Task.Run(() =>
+            {
+                for (var i = 0; i < 25; i++)
+                    store.StoreOutgoing(Message.Create(data: BitConverter.GetBytes(tid * 100 + i), queue: "good", destinationUri: "lq.tcp://127.0.0.1:5050"));
+            }));
+        }
+
+        await Task.WhenAll(tasks);
+
+        badThrew.ShouldBe(1);
+        store.PersistedIncoming("good").Count().ShouldBe(goodFrames.Length * 20);
+        store.PersistedOutgoing().Count().ShouldBe(100);
+    }
+
+    public async Task strict_acid_default_multi_producer_e2e_preserves_zero_message_loss()
+    {
+        using var sender = NewQueue("acid_sender");
+        using var receiver = NewQueue("acid_receiver");
+
+        const int producers = 12;
+        const int perProducer = 50;
+        const int total = producers * perProducer;
+        var dest = $"lq.tcp://localhost:{receiver.Endpoint.Port}";
+
+        var perP = new Message[producers][];
+        var expected = new HashSet<Guid>(total);
+        for (var p = 0; p < producers; p++)
+        {
+            perP[p] = new Message[perProducer];
+            for (var i = 0; i < perProducer; i++)
+            {
+                perP[p][i] = Message.Create(
+                    data: BitConverter.GetBytes(p * 1000 + i),
+                    queue: "acid_receiver",
+                    destinationUri: dest);
+                expected.Add(perP[p][i].Id.MessageIdentifier);
+            }
+        }
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var recvTask = Task.Run(() => receiver.ProcessBatchesAsync("acid_receiver", batch =>
+        {
+            for (var i = 0; i < batch.Count; i++)
+                expected.Remove(batch[i].Id.MessageIdentifier);
+            batch.SuccessfullyReceivedAll();
+            return expected.Count > 0;
+        }, maxBatchSize: 512, pollIntervalInMilliseconds: 10, cancellationToken: cts.Token), cts.Token);
+
+        using var barrier = new Barrier(producers);
+        var threads = new Thread[producers];
+        for (var p = 0; p < producers; p++)
+        {
+            var msgs = perP[p];
+            threads[p] = new Thread(() =>
+            {
+                barrier.SignalAndWait();
+                for (var i = 0; i < msgs.Length; i++)
+                    sender.Send(msgs[i]);
+            });
+            threads[p].Start();
+        }
+        foreach (var t in threads) t.Join();
+
+        await recvTask;
+        expected.Count.ShouldBe(0);
+        receiver.Store.PersistedIncoming("acid_receiver").Any().ShouldBeFalse();
+
+        var dl = DateTime.UtcNow.AddSeconds(5);
+        while (sender.Store.PersistedOutgoing().Any() && DateTime.UtcNow < dl)
             await Task.Delay(20);
         sender.Store.PersistedOutgoing().Any().ShouldBeFalse();
     }
