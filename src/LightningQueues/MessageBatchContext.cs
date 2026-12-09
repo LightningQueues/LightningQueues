@@ -16,6 +16,9 @@ public sealed class MessageBatchContext
     private byte[]? _storageKeys;
     private int _storageKeyCount;
     private long _readWriteGeneration = -1;
+    private bool _committedAll;
+
+    internal bool WasAllCommitted => _committedAll;
     private bool _ackAll;
     private bool[]? _individualAck;
 
@@ -35,6 +38,7 @@ public sealed class MessageBatchContext
         _storageKeys = storageKeys;
         _storageKeyCount = storageKeyCount;
         _ackAll = false;
+        _committedAll = false;
         if (_individualAck is not null)
             Array.Clear(_individualAck);
     }
@@ -89,6 +93,7 @@ public sealed class MessageBatchContext
             {
                 _queue.Store.DeleteIncomingByQueue(_queueName, _messages.AsSpan(0, _count));
             }
+            _committedAll = true;
             return;
         }
 

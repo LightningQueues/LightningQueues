@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -210,6 +211,7 @@ public class LmdbMessageStore : IMessageStore
     private struct PendingWriteOp
     {
         public PendingWriteKind Kind;
+        public bool IsAsync;
         public uint Dbi;
         public nint Ptr;
         public int Count;
@@ -224,10 +226,12 @@ public class LmdbMessageStore : IMessageStore
     {
         public readonly ManualResetEventSlim Event = new(false);
         public TaskCompletionSource? AsyncCompletion;
+        public Action? OnCommitted;
         public LmdbMessageStore? Owner;
         public Exception? Error;
+        public Exception? AsyncError;
         public Dictionary<int, Exception>? PerOpErrors;
-        public int RemainingReferences = 1; // 1 for leader; incremented for each sync/async follower under _writeQueueLock
+        public int RemainingReferences = 1; // 1 for leader; incremented for each sync follower under _writeQueueLock
 
         public Task GetOrCreateAsyncTask()
         {
@@ -238,7 +242,25 @@ public class LmdbMessageStore : IMessageStore
         public void Complete()
         {
             Event.Set();
-            AsyncCompletion?.TrySetResult();
+            var tcs = AsyncCompletion;
+            var onCommitted = OnCommitted;
+            if (tcs is not null)
+            {
+                var err = Error ?? AsyncError;
+                if (err is not null)
+                {
+                    tcs.TrySetException(err);
+                }
+                else
+                {
+                    onCommitted?.Invoke();
+                    tcs.TrySetResult();
+                }
+            }
+            else if (Error is null)
+            {
+                onCommitted?.Invoke();
+            }
         }
     }
 
@@ -248,7 +270,9 @@ public class LmdbMessageStore : IMessageStore
         {
             Interlocked.Decrement(ref _groupBatchPoolCount);
             pooled.Error = null;
+            pooled.AsyncError = null;
             pooled.AsyncCompletion = null;
+            pooled.OnCommitted = null;
             pooled.Owner = null;
             pooled.PerOpErrors?.Clear();
             pooled.RemainingReferences = 1;
@@ -266,7 +290,9 @@ public class LmdbMessageStore : IMessageStore
         if (!_disposed && Volatile.Read(ref _groupBatchPoolCount) < 8)
         {
             batch.Error = null;
+            batch.AsyncError = null;
             batch.AsyncCompletion = null;
+            batch.OnCommitted = null;
             batch.Owner = null;
             batch.PerOpErrors?.Clear();
             _groupBatchPool.Enqueue(batch);
@@ -279,6 +305,7 @@ public class LmdbMessageStore : IMessageStore
 
     private ValueTask EnqueueAsyncCoalescedWrite(
         PendingWriteOp op,
+        Action? onCommitted = null,
         Message[]? rentedToReturn = null,
         CancellationToken cancellationToken = default)
     {
@@ -290,20 +317,20 @@ public class LmdbMessageStore : IMessageStore
         }
 
         CheckDisposed();
+        op.IsAsync = true;
 
         GroupCommitBatch batchHandle;
         Task asyncTask;
-        int opIndex;
         bool shouldQueueLeader;
 
         lock (_writeQueueLock)
         {
-            opIndex = _pendingWriteOps.Count;
             _pendingWriteOps.Add(op);
             Volatile.Write(ref _pendingWriteCount, _pendingWriteOps.Count);
             batchHandle = _currentWriteBatch;
+            if (onCommitted is not null)
+                batchHandle.OnCommitted ??= onCommitted;
             asyncTask = batchHandle.GetOrCreateAsyncTask();
-            batchHandle.RemainingReferences++; // follower reference held until AwaitCoalescedBatchAsync finishes
 
             if (!_writeBatchScheduled)
             {
@@ -324,32 +351,24 @@ public class LmdbMessageStore : IMessageStore
             ThreadPool.UnsafeQueueUserWorkItem(static b => b.Owner!.RunScheduledAsyncFlush(b), batchHandle, preferLocal: false);
         }
 
-        return AwaitCoalescedBatchAsync(batchHandle, asyncTask, opIndex, rentedToReturn);
+        // Fast zero-allocation path: return the batch's shared Task directly as a ValueTask
+        // (ZERO async state machine box per caller, ZERO per-caller Interlocked decrements!).
+        if (rentedToReturn is null)
+            return new ValueTask(asyncTask);
+
+        return AwaitAndReturnRentedAsync(asyncTask, rentedToReturn);
     }
 
-    private async ValueTask AwaitCoalescedBatchAsync(
-        GroupCommitBatch batchHandle,
-        Task asyncTask,
-        int opIndex,
-        Message[]? rentedToReturn)
+    private static async ValueTask AwaitAndReturnRentedAsync(Task asyncTask, Message[] rentedToReturn)
     {
-        Exception? error;
         try
         {
             await asyncTask.ConfigureAwait(false);
-            error = batchHandle.Error;
-            if (error is null && batchHandle.PerOpErrors is not null)
-                batchHandle.PerOpErrors.TryGetValue(opIndex, out error);
         }
         finally
         {
-            if (rentedToReturn is not null)
-                System.Buffers.ArrayPool<Message>.Shared.Return(rentedToReturn, clearArray: true);
-            ReleaseGroupCommitBatch(batchHandle);
+            System.Buffers.ArrayPool<Message>.Shared.Return(rentedToReturn, clearArray: true);
         }
-
-        if (error is not null)
-            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error).Throw();
     }
 
     private void RunScheduledAsyncFlush(GroupCommitBatch batchHandle)
@@ -618,8 +637,13 @@ public class LmdbMessageStore : IMessageStore
             }
             catch (Exception opEx)
             {
-                batchHandle.PerOpErrors ??= new Dictionary<int, Exception>(2);
-                batchHandle.PerOpErrors[i] = opEx;
+                if (opsSpan[i].IsAsync)
+                    batchHandle.AsyncError ??= opEx;
+                else
+                {
+                    batchHandle.PerOpErrors ??= new Dictionary<int, Exception>(2);
+                    batchHandle.PerOpErrors[i] = opEx;
+                }
             }
             finally
             {
@@ -763,6 +787,8 @@ public class LmdbMessageStore : IMessageStore
         _useReserveSpace = (options?.UseReserveSpace ?? true) && _v2Serializer is not null;
         _reserveSpaceThresholdBytes = options?.ReserveSpaceThresholdBytes ?? 0;
         _cachedDatabases = new ConcurrentDictionary<string, LightningDatabase>(StringComparer.Ordinal);
+        var existedBeforeOpen = !string.IsNullOrEmpty(_environment.Path)
+            && File.Exists(System.IO.Path.Combine(_environment.Path, "data.mdb"));
         if (!_environment.IsOpened)
         {
             var flags = options?.EnvironmentFlags ?? EnvironmentOpenFlags.NoThreadLocalStorage;
@@ -776,6 +802,8 @@ public class LmdbMessageStore : IMessageStore
             _useManagedReadLock = options is null || options.EnvironmentFlags.HasFlag(EnvironmentOpenFlags.NoLock);
             _isNoSync = options is not null && options.EnvironmentFlags.HasFlag(EnvironmentOpenFlags.NoSync);
         }
+        if (existedBeforeOpen && _v2Serializer is not null)
+            _hasBatchRecords = true;
         if (_useManagedReadLock)
             _rwLock = new ReaderWriterLockSlim(LockRecursionPolicy.SupportsRecursion);
 
@@ -2964,10 +2992,12 @@ public class LmdbMessageStore : IMessageStore
         Span<byte> firstKeyBuffer,
         Span<byte> lastKeyBuffer,
         out bool hasMore,
-        out bool keepRunning)
+        out bool keepRunning,
+        out bool acknowledged)
     {
         hasMore = false;
         keepRunning = true;
+        acknowledged = false;
         CheckDisposed();
         if (maxBatchSize <= 0)
             return 0;
@@ -2999,6 +3029,7 @@ public class LmdbMessageStore : IMessageStore
                 var acked = false;
                 var view = new MessageBatchView(rented.AsSpan(0, count), ref acked);
                 keepRunning = handler(view);
+                acknowledged = acked;
                 if (acked && keyCount > 0)
                     DeleteIncomingByStorageKeysFast(queueName, keysBuf.AsSpan(0, keyCount * 16), keyCount, readWriteGen);
                 return count;
@@ -3169,6 +3200,7 @@ public class LmdbMessageStore : IMessageStore
                 continue;
             }
 
+            acknowledged = acked;
             if (acked && keyCount > 0)
             {
                 // Read tx is already closed above; now delete acknowledged storage keys synchronously on this same thread
@@ -3818,6 +3850,9 @@ public class LmdbMessageStore : IMessageStore
     }
 
     public ValueTask StoreOutgoingAsync(Message message, CancellationToken cancellationToken = default)
+        => StoreOutgoingAsync(message, onCommitted: null, cancellationToken);
+
+    internal ValueTask StoreOutgoingAsync(Message message, Action? onCommitted, CancellationToken cancellationToken = default)
     {
         CheckDisposed();
         if (cancellationToken.IsCancellationRequested)
@@ -3853,6 +3888,7 @@ public class LmdbMessageStore : IMessageStore
             {
                 ExitWrite();
             }
+            onCommitted?.Invoke();
             return ValueTask.CompletedTask;
         }
 
@@ -3860,10 +3896,13 @@ public class LmdbMessageStore : IMessageStore
         {
             Kind = PendingWriteKind.StoreOutgoingSingle,
             Message = message
-        }, cancellationToken: cancellationToken);
+        }, onCommitted: onCommitted, cancellationToken: cancellationToken);
     }
 
     public ValueTask StoreOutgoingAsync(ReadOnlyMemory<Message> messages, CancellationToken cancellationToken = default)
+        => StoreOutgoingAsync(messages, onCommitted: null, cancellationToken);
+
+    internal ValueTask StoreOutgoingAsync(ReadOnlyMemory<Message> messages, Action? onCommitted, CancellationToken cancellationToken = default)
     {
         CheckDisposed();
         if (messages.IsEmpty)
@@ -3901,6 +3940,7 @@ public class LmdbMessageStore : IMessageStore
             {
                 ExitWrite();
             }
+            onCommitted?.Invoke();
             return ValueTask.CompletedTask;
         }
 
@@ -3912,7 +3952,7 @@ public class LmdbMessageStore : IMessageStore
                 MessagesArray = seg.Array,
                 Offset = seg.Offset,
                 Count = seg.Count
-            }, cancellationToken: cancellationToken);
+            }, onCommitted: onCommitted, cancellationToken: cancellationToken);
         }
 
         var rented = System.Buffers.ArrayPool<Message>.Shared.Rent(messages.Length);
@@ -3923,7 +3963,7 @@ public class LmdbMessageStore : IMessageStore
             MessagesArray = rented,
             Offset = 0,
             Count = messages.Length
-        }, rentedToReturn: rented, cancellationToken: cancellationToken);
+        }, onCommitted: onCommitted, rentedToReturn: rented, cancellationToken: cancellationToken);
     }
 
     public void StoreOutgoing(ReadOnlySpan<Message> messages)

@@ -17,6 +17,14 @@ class ParallelExecutionWithCleanup(TestEnvironment environment) : IExecution
 {
     public async Task Run(TestSuite testSuite)
     {
+        if (Environment.GetEnvironmentVariable("LQ_CRASH_WORKER_DIR") is { } workerDir)
+        {
+            var dest = Environment.GetEnvironmentVariable("LQ_CRASH_WORKER_DEST")!;
+            var queueName = Environment.GetEnvironmentVariable("LQ_CRASH_WORKER_QUEUE")!;
+            await CrashRecoveryTests.RunCrashWorkerAsync(workerDir, dest, queueName);
+            return;
+        }
+
         //await RunTestsSynchronous(testSuite);
         await RunTestsInParallel(testSuite);
         TestBase.CleanupSession();

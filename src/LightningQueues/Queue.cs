@@ -22,6 +22,7 @@ namespace LightningQueues;
 public class Queue : IDisposable, IAsyncDisposable
 {
     private readonly Sender _sender;
+    private readonly Action _notifyOutgoingAction;
     private readonly Receiver _receiver;
     private readonly CancellationTokenSource _cancelOnDispose;
     private readonly ILogger _logger;
@@ -43,6 +44,7 @@ public class Queue : IDisposable, IAsyncDisposable
     {
         _receiver = receiver;
         _sender = sender;
+        _notifyOutgoingAction = sender.NotifyOutgoing;
         _cancelOnDispose = new CancellationTokenSource();
         Store = messageStore;
         _logger = logger;
@@ -335,12 +337,19 @@ public class Queue : IDisposable, IAsyncDisposable
 
                 if (readCount > 0)
                 {
-                    Buffer.BlockCopy(nextFirstKey, 0, prevFirstKey, 0, 16);
-                    Buffer.BlockCopy(nextLastKey, 0, prevLastKey, 0, 16);
-                    hasPrevBatch = true;
-
                     batchContext.Reset(batchBuffer, readCount, readWriteGen, storageKeysBuffer, storageKeyCount);
                     yield return batchContext;
+
+                    if (batchContext.WasAllCommitted)
+                    {
+                        hasPrevBatch = false;
+                    }
+                    else
+                    {
+                        Buffer.BlockCopy(nextFirstKey, 0, prevFirstKey, 0, 16);
+                        Buffer.BlockCopy(nextLastKey, 0, prevLastKey, 0, 16);
+                        hasPrevBatch = true;
+                    }
 
                     if (hasMore || readCount == maxBatchSize)
                         continue;
@@ -395,6 +404,7 @@ public class Queue : IDisposable, IAsyncDisposable
                 ReadOnlySpan<byte>.Empty,
                 Span<byte>.Empty,
                 Span<byte>.Empty,
+                out _,
                 out _,
                 out _);
         }
@@ -477,6 +487,7 @@ public class Queue : IDisposable, IAsyncDisposable
                 int processedCount;
                 bool hasMore;
                 bool keepRunning;
+                bool acknowledged;
 
                 if (lmdbStore is not null)
                 {
@@ -489,7 +500,8 @@ public class Queue : IDisposable, IAsyncDisposable
                         nextFirstKey,
                         nextLastKey,
                         out hasMore,
-                        out keepRunning);
+                        out keepRunning,
+                        out acknowledged);
                 }
                 else
                 {
@@ -502,11 +514,13 @@ public class Queue : IDisposable, IAsyncDisposable
                         nextLastKey);
                     hasMore = processedCount == maxBatchSize;
                     keepRunning = true;
+                    acknowledged = false;
                     if (processedCount > 0)
                     {
                         var acked = false;
                         var view = new MessageBatchView(fallbackBuffer.AsSpan(0, processedCount), ref acked);
                         keepRunning = handler(view);
+                        acknowledged = acked;
                         if (acked)
                             Store.DeleteIncomingByQueue(queueName, fallbackBuffer.AsSpan(0, processedCount));
                     }
@@ -517,9 +531,16 @@ public class Queue : IDisposable, IAsyncDisposable
 
                 if (processedCount > 0)
                 {
-                    Buffer.BlockCopy(nextFirstKey, 0, prevFirstKey, 0, 16);
-                    Buffer.BlockCopy(nextLastKey, 0, prevLastKey, 0, 16);
-                    hasPrevBatch = true;
+                    if (acknowledged)
+                    {
+                        hasPrevBatch = false;
+                    }
+                    else
+                    {
+                        Buffer.BlockCopy(nextFirstKey, 0, prevFirstKey, 0, 16);
+                        Buffer.BlockCopy(nextLastKey, 0, prevLastKey, 0, 16);
+                        hasPrevBatch = true;
+                    }
 
                     if (hasMore || processedCount == maxBatchSize)
                         continue;
@@ -631,54 +652,64 @@ public class Queue : IDisposable, IAsyncDisposable
     /// <summary>
     /// Durably persists a single outgoing message asynchronously without blocking a ThreadPool thread
     /// during real-disk <c>fsync</c>, allowing hundreds of concurrent async callers to coalesce into a
-    /// single strict-ACID LMDB write transaction executed synchronously on one thread.
+    /// single strict-ACID LMDB write transaction executed synchronously on one thread with near-zero allocation.
     /// </summary>
-    public async ValueTask SendAsync(Message message, CancellationToken cancellationToken = default)
+    public ValueTask SendAsync(Message message, CancellationToken cancellationToken = default)
     {
-        _logger.QueueSend(message.Id);
+        if (_logger.IsEnabled(LogLevel.Debug))
+            _logger.QueueSend(message.Id);
+        if (Store is LmdbMessageStore lmdbStore)
+            return lmdbStore.StoreOutgoingAsync(message, _notifyOutgoingAction, cancellationToken);
+
+        return SendFallbackAsync(message, cancellationToken);
+    }
+
+    private ValueTask SendFallbackAsync(Message message, CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested)
+            return ValueTask.FromCanceled(cancellationToken);
         try
         {
-            if (Store is LmdbMessageStore lmdbStore)
-                await lmdbStore.StoreOutgoingAsync(message, cancellationToken).ConfigureAwait(false);
-            else
-                Store.StoreOutgoing(message);
+            Store.StoreOutgoing(message);
             _sender.NotifyOutgoing();
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
         }
         catch (Exception ex)
         {
             _logger.QueueSendError(message.Id, ex);
         }
+        return ValueTask.CompletedTask;
     }
 
     /// <summary>
     /// Durably persists a batch of outgoing messages asynchronously without blocking a ThreadPool thread
     /// during real-disk <c>fsync</c>, coalescing with concurrent writes on a single LMDB writer thread.
     /// </summary>
-    public async ValueTask SendAsync(ReadOnlyMemory<Message> messages, CancellationToken cancellationToken = default)
+    public ValueTask SendAsync(ReadOnlyMemory<Message> messages, CancellationToken cancellationToken = default)
     {
         if (messages.IsEmpty)
-            return;
-        _logger.QueueSendBatch(messages.Length);
+            return ValueTask.CompletedTask;
+        if (_logger.IsEnabled(LogLevel.Debug))
+            _logger.QueueSendBatch(messages.Length);
+        if (Store is LmdbMessageStore lmdbStore)
+            return lmdbStore.StoreOutgoingAsync(messages, _notifyOutgoingAction, cancellationToken);
+
+        return SendBatchFallbackAsync(messages, cancellationToken);
+    }
+
+    private ValueTask SendBatchFallbackAsync(ReadOnlyMemory<Message> messages, CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested)
+            return ValueTask.FromCanceled(cancellationToken);
         try
         {
-            if (Store is LmdbMessageStore lmdbStore)
-                await lmdbStore.StoreOutgoingAsync(messages, cancellationToken).ConfigureAwait(false);
-            else
-                Store.StoreOutgoing(messages.Span);
+            Store.StoreOutgoing(messages.Span);
             _sender.NotifyOutgoing();
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
         }
         catch (Exception ex)
         {
             _logger.QueueOutgoingError(ex);
         }
+        return ValueTask.CompletedTask;
     }
 
     /// <summary>

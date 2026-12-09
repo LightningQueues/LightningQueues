@@ -45,6 +45,12 @@ internal sealed class AsyncSignal
     }
 
     /// <summary>
+    /// Atomically consumes a pending signal if present, returning true if signaled.
+    /// </summary>
+    public bool TryConsumeSignal()
+        => ReferenceEquals(Interlocked.CompareExchange(ref _state, null, SignaledSentinel), SignaledSentinel);
+
+    /// <summary>
     /// Waits until signaled, the timeout elapses, or cancellation is requested.
     /// Returns true if woken by a signal, false if timed out.
     /// </summary>

@@ -602,9 +602,12 @@ public class Sender : IDisposable
             initialGroups.Clear();
 
             // 2. Continuously read subsequent outgoing batches synchronously (closing LMDB read tx before any await)
-            //    and fan them out across all active per-endpoint V2 pipelines.
+            //    and fan them out across all active per-endpoint V2 pipelines. Keep warm workers alive briefly
+            //    (up to 3ms idle) so back-to-back multi-dest bursts reuse the same channels, workers, and sockets.
+            var warmIdleTimeout = TimeSpan.FromMilliseconds(3);
             while (!shutdownToken.IsCancellationRequested)
             {
+                _outgoingSignal.Reset();
                 nextGroups.Clear();
                 var nextCount = messageStore.ReadOutgoingGroups(
                     nextGroups,
@@ -616,7 +619,24 @@ public class Sender : IDisposable
                     out var hasMore);
 
                 if (nextCount == 0)
+                {
+                    if (_outgoingSignal.TryConsumeSignal())
+                        continue;
+
+                    // Wait briefly for back-to-back bursts (e.g. sequential Send(batch) fsyncs) before tearing down
+                    bool woke;
+                    try
+                    {
+                        woke = await _outgoingSignal.WaitAsync(warmIdleTimeout, shutdownToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                    if (woke)
+                        continue;
                     break;
+                }
 
                 for (var i = 0; i < nextGroups.Count; i++)
                 {
@@ -626,8 +646,20 @@ public class Sender : IDisposable
                 }
                 nextGroups.Clear();
 
-                if (!hasMore)
-                    break;
+                if (!hasMore && !_outgoingSignal.TryConsumeSignal())
+                {
+                    bool woke;
+                    try
+                    {
+                        woke = await _outgoingSignal.WaitAsync(warmIdleTimeout, shutdownToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                    if (!woke)
+                        break;
+                }
             }
         }
         finally
