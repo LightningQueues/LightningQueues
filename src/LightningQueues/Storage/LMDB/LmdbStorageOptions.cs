@@ -56,10 +56,10 @@ public class LmdbStorageOptions
 
     /// <summary>
     /// Minimum payload size in bytes before using MDB_RESERVE instead of the single-pass TLS buffer copy.
-    /// Below this threshold, single-pass UTF-8 encoding + L1 cache copy is faster than pre-calculating exact UTF-8 byte lengths.
-    /// Default is 4096 bytes. Set to 0 to always use MDB_RESERVE.
+    /// With single-lookup UTF-8 encode caching, MDB_RESERVE is faster at all payload sizes (64B, 1KB, 16KB+).
+    /// Default is 0 bytes (always use MDB_RESERVE for V2).
     /// </summary>
-    public int ReserveSpaceThresholdBytes { get; set; } = 4096;
+    public int ReserveSpaceThresholdBytes { get; set; } = 0;
 
     /// <summary>
     /// Creates options with LightningDB's built-in GuidComparer optimized for 16-byte GUID keys.

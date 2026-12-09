@@ -10,6 +10,7 @@ using Microsoft.Extensions.Logging;
 using LightningQueues.Net;
 using LightningQueues.Net.Tcp;
 using LightningQueues.Storage;
+using LightningQueues.Storage.LMDB;
 
 namespace LightningQueues;
 
@@ -250,6 +251,7 @@ public class Queue : IDisposable, IAsyncDisposable
             : null;
         var effectiveToken = linkedSource?.Token ?? _cancelOnDispose.Token;
 
+        var lmdbStore = Store as LmdbMessageStore;
         var pollInterval = TimeSpan.FromMilliseconds(pollIntervalInMilliseconds);
         var signal = GetOrCreateIncomingSignal(queueName);
         var batchBuffer = ArrayPool<Message>.Shared.Rent(maxBatchSize);
@@ -277,6 +279,7 @@ public class Queue : IDisposable, IAsyncDisposable
                     observedEpoch = currentEpoch;
                 }
 
+                var readWriteGen = lmdbStore is not null ? lmdbStore.CaptureWriteGeneration() : -1;
                 var readCount = poolPayloads
                     ? Store.ReadIncomingBatch(
                         queueName,
@@ -300,7 +303,7 @@ public class Queue : IDisposable, IAsyncDisposable
                     Buffer.BlockCopy(nextLastKey, 0, prevLastKey, 0, 16);
                     hasPrevBatch = true;
 
-                    batchContext.Reset(batchBuffer, readCount);
+                    batchContext.Reset(batchBuffer, readCount, readWriteGen);
                     yield return batchContext;
 
                     if (readCount == maxBatchSize)

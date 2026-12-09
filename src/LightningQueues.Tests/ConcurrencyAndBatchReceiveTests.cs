@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using LightningQueues.Serialization.V2;
+using LightningQueues.Storage.LMDB;
 using Shouldly;
 
 namespace LightningQueues.Tests;
@@ -188,5 +190,114 @@ public class ConcurrencyAndBatchReceiveTests : TestBase
 
         received.ShouldBe(totalMessages);
         seenIndices.ShouldAllBe(x => x);
+    }
+
+    public void mdb_reserve_single_lookup_roundtrips_all_message_shapes()
+    {
+        var serializer = new V2MessageSerializer();
+        using var env = LightningEnvironment();
+        var options = new LmdbStorageOptions { UseReserveSpace = true, ReserveSpaceThresholdBytes = 0, UseAppendData = true };
+        using var store = new LmdbMessageStore(env, serializer, options);
+        store.CreateQueue("q-ütf8");
+
+        var deliverBy = DateTime.UtcNow.AddMinutes(5);
+        var largePayload = new byte[16384];
+        new Random(123).NextBytes(largePayload);
+
+        var messages = new[]
+        {
+            Message.Create(data: [], queue: "q-ütf8", destinationUri: "lq.tcp://127.0.0.1:5050"),
+            Message.Create(data: [1, 2, 3, 4], queue: "q-ütf8", subQueue: "sub-1", destinationUri: "lq.tcp://127.0.0.1:5050"),
+            Message.Create(data: new byte[1024], queue: "q-ütf8", destinationUri: "lq.tcp://127.0.0.1:5050", deliverBy: deliverBy, maxAttempts: 7),
+            Message.Create(data: largePayload, queue: "q-ütf8", destinationUri: "lq.tcp://127.0.0.1:5050"),
+            Message.Create(data: [9, 8, 7], queue: "q-ütf8", destinationUri: "lq.tcp://127.0.0.1:5050", headers: new Dictionary<string, string> { ["k1"] = "v1", ["k2"] = "v2" })
+        };
+
+        store.StoreOutgoing(messages.AsSpan());
+
+        var stored = store.PersistedOutgoing().ToList();
+        stored.Count.ShouldBe(messages.Length);
+
+        for (var i = 0; i < messages.Length; i++)
+        {
+            stored[i].Id.ShouldBe(messages[i].Id);
+            stored[i].Queue.Span.SequenceEqual(messages[i].Queue.Span).ShouldBeTrue();
+            stored[i].DestinationUri.Span.SequenceEqual(messages[i].DestinationUri.Span).ShouldBeTrue();
+            stored[i].SubQueue.Span.SequenceEqual(messages[i].SubQueue.Span).ShouldBeTrue();
+            stored[i].Data.Span.SequenceEqual(messages[i].Data.Span).ShouldBeTrue();
+            stored[i].MaxAttempts.ShouldBe(messages[i].MaxAttempts);
+        }
+
+        stored[4].GetHeadersDictionary()["k1"].ShouldBe("v1");
+        stored[4].GetHeadersDictionary()["k2"].ShouldBe("v2");
+    }
+
+    public async Task generation_guarded_truncate_clears_drained_queue_and_preserves_concurrent_arrivals()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var queue = new QueueConfiguration()
+            .WithDefaultsForTest(Console)
+            .BuildAndStartQueue("test");
+
+        // Case 1: Draining full batch (>= 32 msgs) with no concurrent writes triggers O(1) truncate path cleanly
+        var batch1 = Enumerable.Range(0, 64)
+            .Select(i => Message.Create(data: BitConverter.GetBytes(i), queue: "test"))
+            .ToArray();
+        queue.Store.StoreIncoming(batch1);
+
+        await foreach (var batch in queue.ReceiveBatch("test", maxBatchSize: 128, cancellationToken: cts.Token))
+        {
+            batch.Count.ShouldBe(64);
+            batch.SuccessfullyReceivedAll();
+            batch.CommitChanges();
+            break;
+        }
+        queue.Store.PersistedIncoming("test").Any().ShouldBeFalse();
+
+        // Case 2: A new message arrives AFTER ReadIncomingBatch and BEFORE CommitChanges;
+        // write generation changes so truncate is skipped and the newly arrived message MUST be preserved!
+        var batch2 = Enumerable.Range(100, 64)
+            .Select(i => Message.Create(data: BitConverter.GetBytes(i), queue: "test"))
+            .ToArray();
+        queue.Store.StoreIncoming(batch2);
+
+        var lateArrival = Message.Create(data: BitConverter.GetBytes(9999), queue: "test");
+        await foreach (var batch in queue.ReceiveBatch("test", maxBatchSize: 128, cancellationToken: cts.Token))
+        {
+            batch.Count.ShouldBe(64);
+            // Concurrent arrival while consumer is processing the batch
+            queue.Enqueue(lateArrival);
+            batch.SuccessfullyReceivedAll();
+            batch.CommitChanges();
+            break;
+        }
+
+        var remaining = queue.Store.PersistedIncoming("test").ToList();
+        remaining.Count.ShouldBe(1);
+        remaining[0].Id.ShouldBe(lateArrival.Id);
+    }
+
+    public async Task pooled_group_commit_handles_heavy_concurrent_single_sends()
+    {
+        var serializer = new V2MessageSerializer();
+        using var env = LightningEnvironment();
+        using var store = new LmdbMessageStore(env, serializer);
+
+        const int threads = 8;
+        const int perThread = 100;
+        var tasks = Enumerable.Range(0, threads).Select(t => Task.Run(() =>
+        {
+            for (var i = 0; i < perThread; i++)
+            {
+                store.StoreOutgoing(Message.Create(
+                    data: BitConverter.GetBytes(t * 1000 + i),
+                    queue: "receiver",
+                    destinationUri: "lq.tcp://127.0.0.1:5050"));
+            }
+        })).ToArray();
+
+        await Task.WhenAll(tasks);
+
+        store.PersistedOutgoing().Count().ShouldBe(threads * perThread);
     }
 }

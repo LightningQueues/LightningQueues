@@ -1,4 +1,5 @@
 using System;
+using LightningQueues.Storage.LMDB;
 
 namespace LightningQueues;
 
@@ -12,6 +13,7 @@ public sealed class MessageBatchContext
     private readonly string _queueName;
     private Message[] _messages;
     private int _count;
+    private long _readWriteGeneration = -1;
     private bool _ackAll;
     private bool[]? _individualAck;
 
@@ -23,10 +25,11 @@ public sealed class MessageBatchContext
         _count = count;
     }
 
-    internal void Reset(Message[] messages, int count)
+    internal void Reset(Message[] messages, int count, long readWriteGeneration = -1)
     {
         _messages = messages;
         _count = count;
+        _readWriteGeneration = readWriteGeneration;
         _ackAll = false;
         if (_individualAck is not null)
             Array.Clear(_individualAck);
@@ -69,7 +72,10 @@ public sealed class MessageBatchContext
     {
         if (_ackAll)
         {
-            _queue.Store.DeleteIncomingByQueue(_queueName, _messages.AsSpan(0, _count));
+            if (_readWriteGeneration >= 0 && _queue.Store is LmdbMessageStore lmdbStore)
+                lmdbStore.DeleteIncomingByQueueFast(_queueName, _messages.AsSpan(0, _count), _readWriteGeneration);
+            else
+                _queue.Store.DeleteIncomingByQueue(_queueName, _messages.AsSpan(0, _count));
             return;
         }
 

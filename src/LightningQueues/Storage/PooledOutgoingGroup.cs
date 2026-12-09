@@ -17,7 +17,7 @@ namespace LightningQueues.Storage;
 /// </summary>
 public sealed class PooledOutgoingGroup : IDisposable
 {
-    private const int MaxPooledInstances = 16;
+    private const int MaxPooledInstances = 24;
     private const int MaxRetainedFrameBytes = 2 * 1024 * 1024;
     private const int MaxRetainedIdBytes = 256 * 1024;
 

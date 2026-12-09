@@ -30,17 +30,192 @@ public sealed class V2MessageSerializer : IMessageSerializer
     [ThreadStatic]
     private static byte[]? _tlsSingleBuffer;
 
-    private sealed class Utf8CacheEntry(byte[] utf8Bytes, string value)
+    internal sealed class Utf8CacheEntry(byte[] utf8Bytes, string value)
     {
         public readonly byte[] Utf8Bytes = utf8Bytes;
         public readonly string Value = value;
         public readonly ReadOnlyMemory<char> Memory = value.AsMemory();
     }
 
+    internal struct EncodeMruCache
+    {
+        public string? LastQueueText;
+        public byte[]? LastQueueUtf8;
+        public string? LastDestText;
+        public byte[]? LastDestUtf8;
+    }
+
+    internal struct DecodeMruCache
+    {
+        public Utf8CacheEntry? LastQueue;
+        public Utf8CacheEntry? LastDest;
+    }
+
+    internal readonly struct PreparedV2FastWrite(byte[]? queueUtf8, byte[]? destUtf8, byte[]? subQueueUtf8, int totalLength)
+    {
+        public readonly byte[]? QueueUtf8 = queueUtf8;
+        public readonly byte[]? DestUtf8 = destUtf8;
+        public readonly byte[]? SubQueueUtf8 = subQueueUtf8;
+        public readonly int TotalLength = totalLength;
+    }
+
     private sealed class Utf8EncodeCacheEntry(string text, byte[] utf8Bytes)
     {
         public readonly string Text = text;
         public readonly byte[] Utf8Bytes = utf8Bytes;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool TryResolveCachedUtf8(ReadOnlyMemory<char> mem, ref string? mruText, ref byte[]? mruUtf8, out byte[]? utf8)
+    {
+        if (mem.IsEmpty)
+        {
+            utf8 = null;
+            return true;
+        }
+
+        if (!MemoryMarshal.TryGetString(mem, out var text, out var start, out var length)
+            || start != 0 || length != text.Length || length > MaxCachedEncodeChars)
+        {
+            utf8 = null;
+            return false;
+        }
+
+        if (ReferenceEquals(text, mruText))
+        {
+            utf8 = mruUtf8;
+            return true;
+        }
+
+        var slot = (RuntimeHelpers.GetHashCode(text) >> 4) & EncodeCacheMask;
+        var entry = _encodeCache[slot];
+        byte[] bytes;
+        if (entry is not null && ReferenceEquals(entry.Text, text))
+            bytes = entry.Utf8Bytes;
+        else
+            bytes = PopulateEncodeCache(text, slot);
+
+        mruText = text;
+        mruUtf8 = bytes;
+        utf8 = bytes;
+        return true;
+    }
+
+    /// <summary>
+    /// Single-lookup preparation for direct-to-page MDB_RESERVE serialization.
+    /// Resolves Queue/Destination/SubQueue UTF-8 byte arrays once (using a batch MRU cache)
+    /// and computes exact serialized length in O(1) without scanning UTF-16 strings.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool TryPrepareFastWrite(in Message message, ref EncodeMruCache mru, out PreparedV2FastWrite prepared)
+    {
+        if (message.Headers.Count != 0)
+        {
+            prepared = default;
+            return false;
+        }
+
+        if (!TryResolveCachedUtf8(message.Queue, ref mru.LastQueueText, ref mru.LastQueueUtf8, out var qUtf8)
+            || !TryResolveCachedUtf8(message.DestinationUri, ref mru.LastDestText, ref mru.LastDestUtf8, out var dUtf8))
+        {
+            prepared = default;
+            return false;
+        }
+
+        byte[]? sqUtf8 = null;
+        if (!message.SubQueue.IsEmpty)
+        {
+            sqUtf8 = TryGetCachedUtf8(message.SubQueue);
+            if (sqUtf8 is null)
+            {
+                prepared = default;
+                return false;
+            }
+        }
+
+        var totalLen = MessageFormatV2.HeaderSize
+            + (qUtf8?.Length ?? 0)
+            + (dUtf8?.Length ?? 0)
+            + (sqUtf8?.Length ?? 0)
+            + message.Data.Length;
+
+        prepared = new PreparedV2FastWrite(qUtf8, dUtf8, sqUtf8, totalLen);
+        return true;
+    }
+
+    /// <summary>
+    /// Writes a prepared header-free V2 message directly into a reserved LMDB mmap span
+    /// with zero UTF-8 transcoding, zero cache lookups, and zero intermediate buffer copies.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void WritePreparedFast(Span<byte> destination, in Message message, in PreparedV2FastWrite prepared)
+    {
+        var qUtf8 = prepared.QueueUtf8;
+        var dUtf8 = prepared.DestUtf8;
+        var sqUtf8 = prepared.SubQueueUtf8;
+        var qLen = qUtf8?.Length ?? 0;
+        var dLen = dUtf8?.Length ?? 0;
+        var sqLen = sqUtf8?.Length ?? 0;
+        var dataSpan = message.Data.Span;
+        var totalLength = prepared.TotalLength;
+
+        ushort flags = MessageFormatV2.Version2;
+        long deliverByBinary = 0;
+        if (message.DeliverBy.HasValue)
+        {
+            flags |= MessageFormatV2.FlagHasDeliverBy;
+            deliverByBinary = message.DeliverBy.Value.ToBinary();
+        }
+
+        var maxAttempts = 0;
+        if (message.MaxAttempts.HasValue)
+        {
+            flags |= MessageFormatV2.FlagHasMaxAttempts;
+            maxAttempts = message.MaxAttempts.Value;
+        }
+
+        if (BitConverter.IsLittleEndian)
+        {
+            ref var dst = ref MemoryMarshal.GetReference(destination);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, MessageFormatV2.OffsetTotalLength), totalLength);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, MessageFormatV2.OffsetSourceInstanceId), message.Id.SourceInstanceId);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, MessageFormatV2.OffsetMessageIdentifier), message.Id.MessageIdentifier);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, MessageFormatV2.OffsetSentAt), message.SentAt.ToBinary());
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, MessageFormatV2.OffsetDeliverBy), deliverByBinary);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, MessageFormatV2.OffsetMaxAttempts), maxAttempts);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, MessageFormatV2.OffsetQueueByteLen), (ushort)qLen);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, MessageFormatV2.OffsetDestinationByteLen), (ushort)dLen);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, MessageFormatV2.OffsetSubQueueByteLen), (ushort)sqLen);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, MessageFormatV2.OffsetHeaderCount), (ushort)0);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, MessageFormatV2.OffsetDataLength), dataSpan.Length);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, MessageFormatV2.OffsetSentAttempts), (ushort)0);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, MessageFormatV2.OffsetFlags), flags);
+
+            var pos = MessageFormatV2.HeaderSize;
+            if (qLen > 0)
+            {
+                Unsafe.CopyBlockUnaligned(ref Unsafe.Add(ref dst, pos), ref MemoryMarshal.GetArrayDataReference(qUtf8!), (uint)qLen);
+                pos += qLen;
+            }
+            if (dLen > 0)
+            {
+                Unsafe.CopyBlockUnaligned(ref Unsafe.Add(ref dst, pos), ref MemoryMarshal.GetArrayDataReference(dUtf8!), (uint)dLen);
+                pos += dLen;
+            }
+            if (sqLen > 0)
+            {
+                Unsafe.CopyBlockUnaligned(ref Unsafe.Add(ref dst, pos), ref MemoryMarshal.GetArrayDataReference(sqUtf8!), (uint)sqLen);
+                pos += sqLen;
+            }
+            if (!dataSpan.IsEmpty)
+            {
+                Unsafe.CopyBlockUnaligned(ref Unsafe.Add(ref dst, pos), ref MemoryMarshal.GetReference(dataSpan), (uint)dataSpan.Length);
+            }
+        }
+        else
+        {
+            WriteMessage(destination, in message);
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -360,7 +535,9 @@ public sealed class V2MessageSerializer : IMessageSerializer
     public Message ToMessage(ReadOnlySpan<byte> buffer)
     {
         var dummyOffset = 0;
-        return ToMessageCore(buffer, payloadSlab: null, ref dummyOffset);
+        DecodeMruCache mru = default;
+        ToMessageCore(buffer, payloadSlab: null, ref dummyOffset, ref mru, out var result);
+        return result;
     }
 
     /// <summary>
@@ -368,9 +545,31 @@ public sealed class V2MessageSerializer : IMessageSerializer
     /// eliminating per-message byte[] allocations during batch reads while remaining 100% GC-safe.
     /// </summary>
     public Message ToMessage(ReadOnlySpan<byte> buffer, byte[] payloadSlab, ref int slabOffset)
-        => ToMessageCore(buffer, payloadSlab, ref slabOffset);
+    {
+        DecodeMruCache mru = default;
+        ToMessageCore(buffer, payloadSlab, ref slabOffset, ref mru, out var result);
+        return result;
+    }
 
-    private Message ToMessageCore(ReadOnlySpan<byte> buffer, byte[]? payloadSlab, ref int slabOffset)
+    /// <summary>
+    /// In-place batch deserializer writing directly to <paramref name="result"/> (avoiding a 200-byte struct return copy)
+    /// and using <paramref name="mru"/> to skip UTF-8 hashing on repeated Queue and DestinationUri strings.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void ToMessageDirect(
+        ReadOnlySpan<byte> buffer,
+        byte[]? payloadSlab,
+        ref int slabOffset,
+        ref DecodeMruCache mru,
+        out Message result)
+        => ToMessageCore(buffer, payloadSlab, ref slabOffset, ref mru, out result);
+
+    private void ToMessageCore(
+        ReadOnlySpan<byte> buffer,
+        byte[]? payloadSlab,
+        ref int slabOffset,
+        ref DecodeMruCache mru,
+        out Message result)
     {
         if (buffer.Length < MessageFormatV2.HeaderSize)
             throw new ProtocolViolationException($"V2 message buffer too small: {buffer.Length} bytes");
@@ -464,11 +663,47 @@ public sealed class V2MessageSerializer : IMessageSerializer
         if (pos + queueLen + destLen + subQueueLen > totalLen)
             throw new ProtocolViolationException("V2 message truncated in string section");
 
-        var queue = queueLen > 0 ? InternUtf8(buffer.Slice(pos, queueLen)) : string.Empty.AsMemory();
-        pos += queueLen;
+        ReadOnlyMemory<char> queue;
+        if (queueLen > 0)
+        {
+            var qSpan = buffer.Slice(pos, queueLen);
+            if (mru.LastQueue is { } lq && qSpan.SequenceEqual(lq.Utf8Bytes))
+            {
+                queue = lq.Memory;
+            }
+            else
+            {
+                var entry = InternUtf8Entry(qSpan);
+                mru.LastQueue = entry;
+                queue = entry.Memory;
+            }
+            pos += queueLen;
+        }
+        else
+        {
+            queue = string.Empty.AsMemory();
+        }
 
-        var destUri = destLen > 0 ? InternUtf8(buffer.Slice(pos, destLen)) : string.Empty.AsMemory();
-        pos += destLen;
+        ReadOnlyMemory<char> destUri;
+        if (destLen > 0)
+        {
+            var dSpan = buffer.Slice(pos, destLen);
+            if (mru.LastDest is { } ld && dSpan.SequenceEqual(ld.Utf8Bytes))
+            {
+                destUri = ld.Memory;
+            }
+            else
+            {
+                var entry = InternUtf8Entry(dSpan);
+                mru.LastDest = entry;
+                destUri = entry.Memory;
+            }
+            pos += destLen;
+        }
+        else
+        {
+            destUri = string.Empty.AsMemory();
+        }
 
         var subQueue = subQueueLen > 0 ? InternUtf8(buffer.Slice(pos, subQueueLen)) : string.Empty.AsMemory();
         pos += subQueueLen;
@@ -543,7 +778,7 @@ public sealed class V2MessageSerializer : IMessageSerializer
             }
         }
 
-        return new Message(
+        result = new Message(
             id: id,
             data: data,
             queue: queue,
@@ -553,6 +788,17 @@ public sealed class V2MessageSerializer : IMessageSerializer
             deliverBy: deliverBy,
             maxAttempts: maxAttempts,
             headers: headers);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private Utf8CacheEntry InternUtf8Entry(ReadOnlySpan<byte> utf8Bytes)
+    {
+        var slot = HashUtf8(utf8Bytes) & Utf8CacheMask;
+        var entry = _utf8Cache[slot];
+        if (entry is not null && utf8Bytes.SequenceEqual(entry.Utf8Bytes))
+            return entry;
+
+        return InternUtf8Slow(utf8Bytes, slot);
     }
 
     /// <summary>

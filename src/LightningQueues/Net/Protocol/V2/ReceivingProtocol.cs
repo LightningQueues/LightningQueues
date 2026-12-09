@@ -19,11 +19,11 @@ using Microsoft.Extensions.Logging;
 namespace LightningQueues.Net.Protocol.V2;
 
 /// <summary>
-/// High-throughput buffered and frame-coalescing V2 receiving protocol.
-/// Reads into a persistent per-connection pooled buffer (eliminating separate header ReadAsync syscalls),
-/// coalesces multiple ready pipelined frames into a SINGLE LMDB write transaction + SINGLE coalesced ack WriteAsync,
-/// validates and stores raw bytes directly with ZERO RawMessageInfo[] allocations and ZERO deserialization,
-/// and notifies Queue receivers using zero-allocation UTF-8 string interning.
+/// High-throughput buffered and multi-frame-coalescing V2 receiving protocol.
+/// Reads into a single L2-cache-hot adaptive pooled buffer per connection (256 KB -> 2 MB for large frames),
+/// coalesces all complete pipelined frames already in the buffer into a SINGLE LMDB write transaction
+/// and a SINGLE coalesced ack WriteAsync without cross-core cache handoffs, validates frames in one pass
+/// while tracking queue affinity, and notifies Queue receivers with zero-allocation UTF-8 interning.
 /// </summary>
 public sealed class ReceivingProtocol(
     IMessageStore store,
@@ -33,6 +33,7 @@ public sealed class ReceivingProtocol(
     ILogger logger) : ProtocolBase(logger), IReceivingProtocol
 {
     private const int InitialReadBufferSize = 256 * 1024;
+    private const int LargeReadBufferSize = 2 * 1024 * 1024;
     private const int MaxCoalescedFrames = 16;
 
     private readonly V2MessageSerializer? _v2Serializer = serializer as V2MessageSerializer;
@@ -93,7 +94,11 @@ public sealed class ReceivingProtocol(
                     var totalNeeded = ConstantsV2.FrameHeaderSize + payloadBytes;
                     if (readBuf.Length < totalNeeded)
                     {
-                        var grown = ArrayPool<byte>.Shared.Rent(totalNeeded);
+                        // Grow adaptively up to 2 MB so 1KB frames (~1 MB) can coalesce multiple frames per commit
+                        var growTo = totalNeeded <= LargeReadBufferSize
+                            ? Math.Max(totalNeeded, LargeReadBufferSize)
+                            : totalNeeded;
+                        var grown = ArrayPool<byte>.Shared.Rent(growTo);
                         var unread = buffered - consumed;
                         if (unread > 0)
                             Buffer.BlockCopy(readBuf, consumed, grown, 0, unread);
@@ -135,7 +140,6 @@ public sealed class ReceivingProtocol(
                     var frameCount = 1;
 
                     // 4. Opportunistically coalesce any additional COMPLETE frames already sitting in readBuf
-                    // (zero extra syscalls, zero added latency when only 1 frame is present!)
                     while (frameCount < MaxCoalescedFrames && buffered - consumed >= ConstantsV2.FrameHeaderSize)
                     {
                         var nextMagic = BinaryPrimitives.ReadUInt16LittleEndian(readBuf.AsSpan(consumed + ConstantsV2.OffsetMagic));
@@ -149,11 +153,11 @@ public sealed class ReceivingProtocol(
 
                         var nextTotalNeeded = ConstantsV2.FrameHeaderSize + nextPayloadBytes;
                         if (buffered - consumed < nextTotalNeeded)
-                            break; // Incomplete frame — stop here and commit what we have
+                            break;
 
                         var nextPayloadOffset = consumed + ConstantsV2.FrameHeaderSize;
                         if (!TryValidateV2Frame(readBuf, nextPayloadOffset, nextPayloadBytes, nextMessageCount, out var nextQueueLen, out var nextSameQueue, out _))
-                            break; // Let next loop iteration send exact serialization failure ack
+                            break;
 
                         if (allSameQueue)
                         {
@@ -191,8 +195,6 @@ public sealed class ReceivingProtocol(
                     }
                     catch (Exception) when (frameCount > 1)
                     {
-                        // Multi-frame failure fallback: replay each frame individually so valid frames commit
-                        // and the offending frame receives its exact per-frame status ack.
                         await StoreFramesIndividuallyAsync(
                             securedStream,
                             ackBuf,
