@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace LightningQueues;
@@ -166,6 +167,16 @@ public readonly struct Message
     }
 
     /// <summary>
+    /// Creates a new Message with an updated queue name
+    /// </summary>
+    public Message WithQueue(ReadOnlyMemory<char> queue)
+    {
+        return new Message(
+            Id, Data, queue, SentAt, SubQueue, DestinationUri,
+            DeliverBy, MaxAttempts, Headers);
+    }
+
+    /// <summary>
     /// Creates a new Message with updated bytes
     /// </summary>
     public Message WithBytes(ReadOnlySequence<byte> bytes)
@@ -195,7 +206,7 @@ public readonly struct Message
     /// </summary>
     public Dictionary<string, string> GetHeadersDictionary()
     {
-        var dict = new Dictionary<string, string>();
+        var dict = new Dictionary<string, string>(Headers.Count);
         Headers.CopyTo(dict);
         return dict;
     }
@@ -209,20 +220,23 @@ public readonly struct FixedHeaders
 {
     private const int MaxHeaders = 4; // Most messages have 0-2 headers
     private const string SentAttemptsKey = "sent-attempts";
-    
+
     // Cache common sent attempt values to avoid string allocations
-    private static readonly ReadOnlyMemory<char>[] CachedSentAttempts = new ReadOnlyMemory<char>[11];
+    private static readonly ReadOnlyMemory<char>[] CachedSentAttempts =
+    [
+        "0".AsMemory(), "1".AsMemory(), "2".AsMemory(), "3".AsMemory(), "4".AsMemory(),
+        "5".AsMemory(), "6".AsMemory(), "7".AsMemory(), "8".AsMemory(), "9".AsMemory(),
+        "10".AsMemory()
+    ];
     private static readonly ReadOnlyMemory<char> SentAttemptsKeyMemory = SentAttemptsKey.AsMemory();
-    
-    static FixedHeaders()
+
+    [InlineArray(MaxHeaders)]
+    private struct HeaderBuffer
     {
-        for (int i = 0; i <= 10; i++)
-        {
-            CachedSentAttempts[i] = i.ToString().AsMemory();
-        }
+        private HeaderEntry _element0;
     }
 
-    private readonly HeaderEntry _h0, _h1, _h2, _h3;
+    private readonly HeaderBuffer _headers;
     private readonly byte _count;
 
     private readonly struct HeaderEntry(ReadOnlyMemory<char> key, ReadOnlyMemory<char> value)
@@ -233,24 +247,9 @@ public readonly struct FixedHeaders
         public bool IsEmpty => Key.IsEmpty;
     }
 
-    private FixedHeaders(ReadOnlySpan<(ReadOnlyMemory<char> key, ReadOnlyMemory<char> value)> headers)
+    private FixedHeaders(HeaderBuffer headers, byte count)
     {
-        var count = Math.Min(headers.Length, MaxHeaders);
-        _count = (byte)count;
-
-        _h0 = count > 0 ? new HeaderEntry(headers[0].key, headers[0].value) : default;
-        _h1 = count > 1 ? new HeaderEntry(headers[1].key, headers[1].value) : default;
-        _h2 = count > 2 ? new HeaderEntry(headers[2].key, headers[2].value) : default;
-        _h3 = count > 3 ? new HeaderEntry(headers[3].key, headers[3].value) : default;
-    }
-
-    // Direct constructor for efficient header updates
-    private FixedHeaders(HeaderEntry h0, HeaderEntry h1, HeaderEntry h2, HeaderEntry h3, byte count)
-    {
-        _h0 = h0;
-        _h1 = h1;
-        _h2 = h2;
-        _h3 = h3;
+        _headers = headers;
         _count = count;
     }
 
@@ -259,88 +258,70 @@ public readonly struct FixedHeaders
         if (headers.Count == 0)
             return default;
 
-        var headerArray = new (ReadOnlyMemory<char>, ReadOnlyMemory<char>)[Math.Min(headers.Count, MaxHeaders)];
-        var headerSpan = headerArray.AsSpan();
-
+        HeaderBuffer buffer = default;
         var index = 0;
         foreach (var kvp in headers)
         {
             if (index >= MaxHeaders) break;
-            headerSpan[index] = (kvp.Key.AsMemory(), kvp.Value.AsMemory());
+            buffer[index] = new HeaderEntry(kvp.Key.AsMemory(), kvp.Value.AsMemory());
             index++;
         }
 
-        return new FixedHeaders(headerSpan.Slice(0, index));
+        return new FixedHeaders(buffer, (byte)index);
     }
 
     public void CopyTo(IDictionary<string, string> target)
     {
         target.Clear();
-        
-        if (_count > 0 && !_h0.IsEmpty) target[_h0.Key.ToString()] = _h0.Value.ToString();
-        if (_count > 1 && !_h1.IsEmpty) target[_h1.Key.ToString()] = _h1.Value.ToString();
-        if (_count > 2 && !_h2.IsEmpty) target[_h2.Key.ToString()] = _h2.Value.ToString();
-        if (_count > 3 && !_h3.IsEmpty) target[_h3.Key.ToString()] = _h3.Value.ToString();
+
+        for (var i = 0; i < _count; i++)
+        {
+            var entry = _headers[i];
+            if (!entry.IsEmpty)
+                target[entry.Key.ToString()] = entry.Value.ToString();
+        }
     }
 
     public int GetSentAttempts()
     {
-        // Check each header for the sent-attempts key
-        if (_count > 0 && _h0.Key.Span.SequenceEqual(SentAttemptsKey))
-            return int.TryParse(_h0.Value.Span, out var val0) ? val0 : 0;
-        if (_count > 1 && _h1.Key.Span.SequenceEqual(SentAttemptsKey))
-            return int.TryParse(_h1.Value.Span, out var val1) ? val1 : 0;
-        if (_count > 2 && _h2.Key.Span.SequenceEqual(SentAttemptsKey))
-            return int.TryParse(_h2.Value.Span, out var val2) ? val2 : 0;
-        if (_count > 3 && _h3.Key.Span.SequenceEqual(SentAttemptsKey))
-            return int.TryParse(_h3.Value.Span, out var val3) ? val3 : 0;
-        
+        var keySpan = SentAttemptsKey.AsSpan();
+        for (var i = 0; i < _count; i++)
+        {
+            var entry = _headers[i];
+            if (entry.Key.Span.SequenceEqual(keySpan))
+                return int.TryParse(entry.Value.Span, out var val) ? val : 0;
+        }
+
         return 0;
     }
 
     public FixedHeaders WithSentAttempts(int attempts)
     {
         // Use cached values for common attempt counts to avoid allocations
-        var attemptsStr = attempts <= 10 ? CachedSentAttempts[attempts] : attempts.ToString().AsMemory();
+        var attemptsStr = (uint)attempts < (uint)CachedSentAttempts.Length
+            ? CachedSentAttempts[attempts]
+            : attempts.ToString().AsMemory();
 
-        // Check if we already have sent-attempts header - if so, can we reuse existing structure?
-        var foundSentAttemptsIndex = -1;
         var sentAttemptsKeySpan = SentAttemptsKey.AsSpan();
-        
-        // Find existing sent-attempts header
-        if (_count > 0 && !_h0.IsEmpty && _h0.Key.Span.SequenceEqual(sentAttemptsKeySpan))
-            foundSentAttemptsIndex = 0;
-        else if (_count > 1 && !_h1.IsEmpty && _h1.Key.Span.SequenceEqual(sentAttemptsKeySpan))
-            foundSentAttemptsIndex = 1;
-        else if (_count > 2 && !_h2.IsEmpty && _h2.Key.Span.SequenceEqual(sentAttemptsKeySpan))
-            foundSentAttemptsIndex = 2;
-        else if (_count > 3 && !_h3.IsEmpty && _h3.Key.Span.SequenceEqual(sentAttemptsKeySpan))
-            foundSentAttemptsIndex = 3;
+        var updatedEntry = new HeaderEntry(SentAttemptsKeyMemory, attemptsStr);
 
-        // If found, create new FixedHeaders with updated value at same position
-        if (foundSentAttemptsIndex >= 0)
+        // Update existing sent-attempts header in place on a copy of the inline buffer
+        for (var i = 0; i < _count; i++)
         {
-            return foundSentAttemptsIndex switch
+            if (!_headers[i].IsEmpty && _headers[i].Key.Span.SequenceEqual(sentAttemptsKeySpan))
             {
-                0 => new FixedHeaders(new HeaderEntry(SentAttemptsKeyMemory, attemptsStr), _h1, _h2, _h3, _count),
-                1 => new FixedHeaders(_h0, new HeaderEntry(SentAttemptsKeyMemory, attemptsStr), _h2, _h3, _count),
-                2 => new FixedHeaders(_h0, _h1, new HeaderEntry(SentAttemptsKeyMemory, attemptsStr), _h3, _count),
-                3 => new FixedHeaders(_h0, _h1, _h2, new HeaderEntry(SentAttemptsKeyMemory, attemptsStr), _count),
-                _ => this // Should never happen
-            };
+                var copy = _headers;
+                copy[i] = updatedEntry;
+                return new FixedHeaders(copy, _count);
+            }
         }
 
-        // Not found - add if there's space, otherwise fall back to array approach
+        // Not found - append if there's space
         if (_count < MaxHeaders)
         {
-            return _count switch
-            {
-                0 => new FixedHeaders(new HeaderEntry(SentAttemptsKeyMemory, attemptsStr), default, default, default, 1),
-                1 => new FixedHeaders(_h0, new HeaderEntry(SentAttemptsKeyMemory, attemptsStr), default, default, 2),
-                2 => new FixedHeaders(_h0, _h1, new HeaderEntry(SentAttemptsKeyMemory, attemptsStr), default, 3),
-                3 => new FixedHeaders(_h0, _h1, _h2, new HeaderEntry(SentAttemptsKeyMemory, attemptsStr), 4),
-                _ => this // Should never happen
-            };
+            var copy = _headers;
+            copy[_count] = updatedEntry;
+            return new FixedHeaders(copy, (byte)(_count + 1));
         }
 
         // No space - return unchanged (sent-attempts will be ignored)
@@ -354,14 +335,14 @@ public readonly struct FixedHeaders
     /// </summary>
     public (ReadOnlyMemory<char> key, ReadOnlyMemory<char> value) GetHeaderAt(int index)
     {
-        return index switch
+        if ((uint)index < _count)
         {
-            0 when _count > 0 && !_h0.IsEmpty => (_h0.Key, _h0.Value),
-            1 when _count > 1 && !_h1.IsEmpty => (_h1.Key, _h1.Value),
-            2 when _count > 2 && !_h2.IsEmpty => (_h2.Key, _h2.Value),
-            3 when _count > 3 && !_h3.IsEmpty => (_h3.Key, _h3.Value),
-            _ => (default, default)
-        };
+            var entry = _headers[index];
+            if (!entry.IsEmpty)
+                return (entry.Key, entry.Value);
+        }
+
+        return (default, default);
     }
 
     /// <summary>
@@ -373,17 +354,13 @@ public readonly struct FixedHeaders
         ReadOnlyMemory<char> key2 = default, ReadOnlyMemory<char> value2 = default,
         ReadOnlyMemory<char> key3 = default, ReadOnlyMemory<char> value3 = default)
     {
+        HeaderBuffer buffer = default;
         var count = 0;
-        if (!key0.IsEmpty) count++;
-        if (!key1.IsEmpty) count++;
-        if (!key2.IsEmpty) count++;
-        if (!key3.IsEmpty) count++;
+        if (!key0.IsEmpty) buffer[count++] = new HeaderEntry(key0, value0);
+        if (!key1.IsEmpty) buffer[count++] = new HeaderEntry(key1, value1);
+        if (!key2.IsEmpty) buffer[count++] = new HeaderEntry(key2, value2);
+        if (!key3.IsEmpty) buffer[count++] = new HeaderEntry(key3, value3);
 
-        return new FixedHeaders(
-            key0.IsEmpty ? default : new HeaderEntry(key0, value0),
-            key1.IsEmpty ? default : new HeaderEntry(key1, value1),
-            key2.IsEmpty ? default : new HeaderEntry(key2, value2),
-            key3.IsEmpty ? default : new HeaderEntry(key3, value3),
-            (byte)count);
+        return new FixedHeaders(buffer, (byte)count);
     }
 }

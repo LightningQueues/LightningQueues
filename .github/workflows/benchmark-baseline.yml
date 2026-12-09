@@ -15,12 +15,12 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@v5
+        uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: '11.0.x'
 
       - name: Restore dependencies
         run: dotnet restore
@@ -48,19 +48,19 @@ jobs:
             -exec cat {} + > benchmark-cache/baseline.json
 
       - name: Cache baseline results
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: benchmark-cache
           key: benchmark-baseline-${{ runner.os }}-${{ github.sha }}
 
       - name: Cache baseline results (latest)
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: benchmark-cache
           key: benchmark-baseline-${{ runner.os }}-latest
 
       - name: Upload baseline artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: benchmark-baseline-${{ github.sha }}
           path: benchmark-cache/

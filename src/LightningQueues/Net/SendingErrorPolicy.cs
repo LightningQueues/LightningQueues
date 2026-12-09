@@ -9,26 +9,15 @@ using LightningQueues.Storage;
 
 namespace LightningQueues.Net;
 
-public class SendingErrorPolicy
+public class SendingErrorPolicy(ILogger logger, IMessageStore store, Channel<OutgoingMessageFailure> failedToConnect)
 {
-    private readonly ILogger _logger;
-    private readonly IMessageStore _store;
-    private readonly Channel<OutgoingMessageFailure> _failedToConnect;
-    private readonly Channel<Message> _retries;
-
-    public SendingErrorPolicy(ILogger logger, IMessageStore store, Channel<OutgoingMessageFailure> failedToConnect)
-    {
-        _logger = logger;
-        _store = store;
-        _failedToConnect = failedToConnect;
-        _retries = Channel.CreateUnbounded<Message>();
-    }
+    private readonly Channel<Message> _retries = Channel.CreateUnbounded<Message>();
 
     public ChannelReader<Message> Retries => _retries.Reader;
 
     public async ValueTask StartRetries(CancellationToken cancellationToken)
     {
-        await foreach (var messageFailure in _failedToConnect.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+        await foreach (var messageFailure in failedToConnect.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
         {
             if (cancellationToken.IsCancellationRequested)
                 break;
@@ -54,9 +43,9 @@ public class SendingErrorPolicy
         if (!shouldRetryOverride)
             return false;
         var totalAttempts = message.MaxAttempts ?? 100;
-        _logger.PolicyShouldRetryAttempts(message.SentAttempts, totalAttempts);
-        if(message.DeliverBy.HasValue)
-            _logger.PolicyShouldRetryTiming(message.DeliverBy, DateTime.Now);
+        logger.PolicyShouldRetryAttempts(message.SentAttempts, totalAttempts);
+        if (message.DeliverBy.HasValue)
+            logger.PolicyShouldRetryTiming(message.DeliverBy, DateTime.Now);
         return message.SentAttempts < totalAttempts
                &&
                (!message.DeliverBy.HasValue || DateTime.Now < message.DeliverBy);
@@ -66,12 +55,11 @@ public class SendingErrorPolicy
     {
         try
         {
-
-            _store.FailedToSend(shouldRemove, messages);
+            store.FailedToSend(shouldRemove, messages);
         }
         catch (Exception ex)
         {
-            _logger.PolicyIncrementFailureError(ex);
+            logger.PolicyIncrementFailureError(ex);
         }
     }
 

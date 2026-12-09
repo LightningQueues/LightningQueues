@@ -20,7 +20,7 @@ public class ReceivingProtocol(IMessageStore store, IStreamSecurity security, IM
     public async Task<IList<Message>> ReceiveMessagesAsync(Stream stream, CancellationToken cancellationToken)
     {
         using var doneCancellation = new CancellationTokenSource();
-        var linkedCancel = CancellationTokenSource.CreateLinkedTokenSource(doneCancellation.Token, cancellationToken);
+        using var linkedCancel = CancellationTokenSource.CreateLinkedTokenSource(doneCancellation.Token, cancellationToken);
         try
         {
             return await ReceiveMessagesAsyncImpl(stream, linkedCancel.Token).ConfigureAwait(false);

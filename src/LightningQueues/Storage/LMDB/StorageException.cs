@@ -3,12 +3,7 @@ using LightningDB;
 
 namespace LightningQueues.Storage.LMDB;
 
-public class StorageException : Exception
+public class StorageException(string message, MDBResultCode resultCode) : Exception(message)
 {
-    public StorageException(string message, MDBResultCode resultCode) : base(message)
-    {
-        ResultCode = resultCode;
-    }
-    
-    public MDBResultCode ResultCode { get; }
+    public MDBResultCode ResultCode { get; } = resultCode;
 }

@@ -31,10 +31,10 @@ public class Sender : IDisposable
     private readonly ConcurrentDictionary<string, CachedDnsEntry> _dnsCache = new();
     private const int DnsCacheTimeoutMs = 300000; // 5 minutes
 
-    private class CachedDnsEntry
+    private sealed class CachedDnsEntry
     {
-        public required IPAddress[] Addresses { get; set; }
-        public DateTime CachedAt { get; set; }
+        public required IPAddress[] Addresses { get; init; }
+        public DateTime CachedAt { get; init; }
         public bool IsExpired => DateTime.UtcNow - CachedAt > TimeSpan.FromMilliseconds(DnsCacheTimeoutMs);
     }
 
@@ -52,31 +52,23 @@ public class Sender : IDisposable
             TimeSpan.FromMilliseconds(ConnectionIdleTimeoutMs));
     }
 
-    private class PooledTcpClient : IDisposable
+    private sealed class PooledTcpClient(Socket socket, string endpoint) : IDisposable
     {
-        public Socket Socket { get; }
-        public NetworkStream Stream { get; }
-        public DateTime LastUsed { get; set; }
-        public string Endpoint { get; }
-
-        public PooledTcpClient(Socket socket, string endpoint)
-        {
-            Socket = socket;
-            Stream = new NetworkStream(socket, ownsSocket: false);
-            Endpoint = endpoint;
-            LastUsed = DateTime.UtcNow;
-        }
+        public Socket Socket { get; } = socket;
+        public NetworkStream Stream { get; } = new(socket, ownsSocket: false);
+        public DateTime LastUsed { get; private set; } = DateTime.UtcNow;
+        public string Endpoint { get; } = endpoint;
 
         public bool IsConnected => Socket.Connected;
-        
+
         public bool IsExpired => DateTime.UtcNow - LastUsed > TimeSpan.FromMilliseconds(ConnectionIdleTimeoutMs);
 
         public void UpdateLastUsed() => LastUsed = DateTime.UtcNow;
 
         public void Dispose()
         {
-            Stream?.Dispose();
-            Socket?.Dispose();
+            Stream.Dispose();
+            Socket.Dispose();
         }
     }
 
@@ -207,47 +199,30 @@ public class Sender : IDisposable
 
     private void ReturnConnection(PooledTcpClient pooledClient)
     {
-        if (pooledClient?.IsConnected == true && !pooledClient.IsExpired)
+        if (pooledClient is { IsConnected: true, IsExpired: false })
         {
             var pool = _connectionPools.GetOrAdd(pooledClient.Endpoint, _ => new ConcurrentQueue<PooledTcpClient>());
-            
-            // Limit pool size to prevent memory leaks
-            var currentSize = 0;
-            var tempList = new List<PooledTcpClient>();
-            
-            while (pool.TryDequeue(out var existing) && currentSize < MaxConnectionsPerEndpoint - 1)
+
+            // Drain any expired/disconnected head entries if pool is at capacity
+            while (pool.Count >= MaxConnectionsPerEndpoint && pool.TryDequeue(out var existing))
             {
                 if (existing.IsConnected && !existing.IsExpired)
                 {
-                    tempList.Add(existing);
-                    currentSize++;
+                    pool.Enqueue(existing);
+                    pooledClient.Dispose();
+                    return;
                 }
-                else
-                {
-                    existing.Dispose();
-                }
+                existing.Dispose();
             }
-            
-            // Return valid connections to pool
-            foreach (var connection in tempList)
-            {
-                pool.Enqueue(connection);
-            }
-            
-            // Add the current connection if there's space
-            if (currentSize < MaxConnectionsPerEndpoint)
+
+            if (pool.Count < MaxConnectionsPerEndpoint)
             {
                 pool.Enqueue(pooledClient);
-            }
-            else
-            {
-                pooledClient.Dispose();
+                return;
             }
         }
-        else
-        {
-            pooledClient?.Dispose();
-        }
+
+        pooledClient.Dispose();
     }
 
     public Channel<OutgoingMessageFailure> FailedToSend() => _failedToSend;
@@ -260,7 +235,7 @@ public class Sender : IDisposable
         {
             try
             {
-                var batch = new List<RawOutgoingMessage>(batchSize);
+                List<RawOutgoingMessage> batch = [with(batchSize)];
                 var batchCount = 0;
 
                 // Read raw messages from storage (zero-copy path - no deserialization)
@@ -380,11 +355,10 @@ public class Sender : IDisposable
     /// </summary>
     private List<Message> DeserializeRawMessages(List<RawOutgoingMessage> rawMessages)
     {
-        var messages = new List<Message>(rawMessages.Count);
+        List<Message> messages = [with(rawMessages.Count)];
         foreach (var raw in rawMessages)
         {
-            var message = _serializer.ToMessage(raw.FullMessage.Span);
-            messages.Add(message);
+            messages.Add(_serializer.ToMessage(raw.FullMessage.Span));
         }
         return messages;
     }

@@ -71,7 +71,7 @@ public interface IMessageStore : IDisposable
     void StoreRawIncoming(RawMessageInfo[] messages, int count, IMessageSerializer serializer)
     {
         // Default implementation: deserialize and use regular storage path
-        var deserializedMessages = new List<Message>(count);
+        List<Message> deserializedMessages = [with(count)];
         for (var i = 0; i < count; i++)
         {
             var msg = serializer.ToMessage(messages[i].FullMessage.Span);

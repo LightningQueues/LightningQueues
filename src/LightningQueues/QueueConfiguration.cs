@@ -9,6 +9,7 @@ using LightningQueues.Serialization;
 using LightningQueues.Storage;
 using LightningQueues.Storage.LMDB;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace LightningQueues;
 
@@ -22,40 +23,6 @@ namespace LightningQueues;
 /// </remarks>
 public class QueueConfiguration
 {
-    #region NoLogging
-    /// <summary>
-    /// Provides a no-op logger implementation that discards all log messages.
-    /// </summary>
-    /// <remarks>
-    /// This is used as the default logger when none is explicitly provided.
-    /// </remarks>
-    private class NoLoggingLogger : ILogger
-    {
-        /// <summary>
-        /// Ignores the log message and does nothing.
-        /// </summary>
-        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
-        {
-        }
-
-        /// <summary>
-        /// Always returns false to indicate that no logging is enabled.
-        /// </summary>
-        public bool IsEnabled(LogLevel logLevel)
-        {
-            return false;
-        }
-
-        /// <summary>
-        /// Returns null as scopes are not supported.
-        /// </summary>
-        public IDisposable? BeginScope<TState>(TState state) where TState : notnull
-        {
-            return null;
-        }
-    }
-    #endregion //NoLogging
-
     private IStreamSecurity? _sendingSecurity;
     private IStreamSecurity? _receivingSecurity;
     private Func<IMessageStore>? _store;
@@ -209,11 +176,11 @@ public class QueueConfiguration
     public QueueConfiguration WithDefaults(string? path = null)
     {
         SerializeWith(new MessageSerializer());
-        LogWith(new NoLoggingLogger());
-        SecureTransportWith(new NoSecurity(), new NoSecurity());
+        LogWith(NullLogger.Instance);
+        SecureTransportWith(NoSecurity.Instance, NoSecurity.Instance);
         TimeoutNetworkBatchAfter(TimeSpan.FromSeconds(5));
         AutomaticEndpoint();
-        if(path != null)
+        if (path != null)
             this.StoreWithLmdb(path, new EnvironmentConfiguration { MaxDatabases = 5, MapSize = 1024 * 1024 * 100 });
         return this;
     }
@@ -237,27 +204,26 @@ public class QueueConfiguration
     /// </remarks>
     public Queue BuildQueue()
     {
-        if (_store == null)
-            throw new ArgumentNullException(nameof(_store), "Storage has not been configured. Are you missing a call to StoreMessagesWith?");
+        var storeFactory = _store
+            ?? throw new ArgumentNullException(nameof(_store), "Storage has not been configured. Are you missing a call to StoreMessagesWith?");
 
-        if (_endpoint == null)
-            throw new ArgumentNullException(nameof(_endpoint), "Endpoint has not been configured. Are you missing a call to ReceiveMessageAt?");
+        var endpoint = _endpoint
+            ?? throw new ArgumentNullException(nameof(_endpoint), "Endpoint has not been configured. Are you missing a call to ReceiveMessageAt?");
 
-        if (_logger == null)
-            throw new ArgumentNullException(nameof(_logger), "Logger has not been configured. Are you missing a call to LogWith or WithDefaults?");
+        var logger = _logger
+            ?? throw new ArgumentNullException(nameof(_logger), "Logger has not been configured. Are you missing a call to LogWith or WithDefaults?");
 
-        if (_sendingSecurity == null || _receivingSecurity == null)
+        if (_sendingSecurity is null || _receivingSecurity is null)
             throw new ArgumentNullException(nameof(_sendingSecurity), "Security has not been configured. Are you missing a call to SecureTransportWith or WithDefaults?");
 
-        var serializer = new MessageSerializer();
-        var store = _store();
-        _sendingProtocol ??= new SendingProtocol(store, _sendingSecurity, serializer, _logger);
-        _receivingProtocol ??= new ReceivingProtocol(store, _receivingSecurity, serializer, new Uri($"lq.tcp://{_endpoint}"), _logger);
+        var serializer = _serializer ?? new MessageSerializer();
+        var store = storeFactory();
+        _sendingProtocol ??= new SendingProtocol(store, _sendingSecurity, serializer, logger);
+        _receivingProtocol ??= new ReceivingProtocol(store, _receivingSecurity, serializer, new Uri($"lq.tcp://{endpoint}"), logger);
 
-        var receiver = new Receiver(_endpoint, _receivingProtocol, _logger);
-        var sender = new Sender(_sendingProtocol, serializer, _logger, _timeoutBatchAfter);
-        var queue = new Queue(receiver, sender, store, _logger);
-        return queue;
+        var receiver = new Receiver(endpoint, _receivingProtocol, logger);
+        var sender = new Sender(_sendingProtocol, serializer, logger, _timeoutBatchAfter);
+        return new Queue(receiver, sender, store, logger);
     }
 
     /// <summary>

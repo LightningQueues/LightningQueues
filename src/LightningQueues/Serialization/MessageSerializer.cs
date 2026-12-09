@@ -4,14 +4,14 @@ using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.Net;
 using System.Text;
 
 namespace LightningQueues.Serialization;
 
 public class MessageSerializer : IMessageSerializer
 {
-    private static readonly MemStringEqualityComparer Comp = new();
-    private readonly ConcurrentDictionary<ReadOnlyMemory<char>, string> _commonStrings = new(Comp);
+    private readonly ConcurrentDictionary<string, string> _commonStrings = new(StringComparer.Ordinal);
     private const int MaxCacheSize = 1000; // Prevent cache from growing too large
 
     // Thread-local pooling for PooledBufferWriter instances to avoid contention
@@ -21,7 +21,7 @@ public class MessageSerializer : IMessageSerializer
     private static PooledBufferWriter RentWriter()
     {
         var writer = _tlsWriter;
-        if (writer != null)
+        if (writer is not null)
         {
             _tlsWriter = null;
             writer.Clear();
@@ -32,7 +32,7 @@ public class MessageSerializer : IMessageSerializer
 
     private static void ReturnWriter(PooledBufferWriter writer)
     {
-        if (_tlsWriter == null)
+        if (_tlsWriter is null)
         {
             writer.Clear();
             _tlsWriter = writer;
@@ -59,21 +59,32 @@ public class MessageSerializer : IMessageSerializer
 
     public IList<Message> ReadMessages(ReadOnlySequence<byte> buffer)
     {
+        if (buffer.IsSingleSegment)
+        {
+            var spanReader = new SpanReader(buffer.FirstSpan);
+            var count = spanReader.ReadInt32();
+            List<Message> result = [with(count)];
+            for (var i = 0; i < count; ++i)
+            {
+                result.Add(ReadMessage(ref spanReader));
+            }
+            return result;
+        }
+
         var reader = new SequenceReader<byte>(buffer);
         if (!reader.TryReadLittleEndian(out int numberOfMessages))
             throw new EndOfStreamException("Failed to read message count");
 
-        var messages = new List<Message>(numberOfMessages);
+        List<Message> messages = [with(numberOfMessages)];
 
         for (var i = 0; i < numberOfMessages; ++i)
         {
-            var msg = ReadMessage(ref reader);
-            messages.Add(msg);
+            messages.Add(ReadMessage(ref reader));
         }
         return messages;
     }
 
-    private void WriteMessages(IBufferWriter<byte> writer, List<Message> messages)
+    private static void WriteMessages(IBufferWriter<byte> writer, List<Message> messages)
     {
         WriteLittleEndian(writer, messages.Count);
         foreach (var message in messages)
@@ -124,13 +135,11 @@ public class MessageSerializer : IMessageSerializer
         }
     }
 
-
     private static void WriteFixedHeaders(IBufferWriter<byte> writer, FixedHeaders headers)
     {
         WriteLittleEndian(writer, headers.Count);
 
-        // Use FixedHeaders iterator to avoid Dictionary allocation
-        for (int i = 0; i < headers.Count; i++)
+        for (var i = 0; i < headers.Count; i++)
         {
             var (key, value) = headers.GetHeaderAt(i);
             WriteCompressedString(writer, key.Span);
@@ -142,90 +151,53 @@ public class MessageSerializer : IMessageSerializer
     {
         try
         {
-            using var owner = MemoryPool<byte>.Shared.Rent(buffer.Length);
-            var memory = owner.Memory;
-            buffer.CopyTo(memory.Span);
-
-            var sequence = new ReadOnlySequence<byte>(memory.Slice(0, buffer.Length));
-            var reader = new SequenceReader<byte>(sequence);
+            var reader = new SpanReader(buffer);
             return ReadMessage(ref reader);
         }
         catch (ArgumentOutOfRangeException)
         {
-            // Convert deserialization issues into protocol violations to maintain compatibility
-            throw new System.Net.ProtocolViolationException("Failed to deserialize message");
+            throw new ProtocolViolationException("Failed to deserialize message");
         }
     }
 
-    private Message ReadMessage(ref SequenceReader<byte> reader)
+    private Message ReadMessage(ref SpanReader reader)
     {
         var id = new MessageId
         {
-            SourceInstanceId = ReadGuid(ref reader),
-            MessageIdentifier = ReadGuid(ref reader)
+            SourceInstanceId = reader.ReadGuid(),
+            MessageIdentifier = reader.ReadGuid()
         };
 
-        // Read strings using the efficient method
         var queue = ReadCommonStringAsMemory(ref reader);
         var subQueue = ReadCommonStringAsMemory(ref reader);
+        var sentAt = DateTime.FromBinary(reader.ReadInt64());
+        var headers = ReadFixedHeaders(ref reader);
 
-        if (!reader.TryReadLittleEndian(out long sentAtBinary))
-            throw new EndOfStreamException("Failed to read SentAt");
-        var sentAt = DateTime.FromBinary(sentAtBinary);
-
-        // Read headers efficiently
-        var headers = ReadFixedHeadersEfficient(ref reader);
-
-        // Read data efficiently - use ArrayPool for all data to reduce allocations
-        if (!reader.TryReadLittleEndian(out int dataLength))
-            throw new EndOfStreamException("Failed to read data length");
-
+        var dataLength = reader.ReadInt32();
         ReadOnlyMemory<byte> data = default;
         if (dataLength > 0)
         {
-            // Always use ArrayPool for consistency and to reduce GC pressure
-            var rentedArray = ArrayPool<byte>.Shared.Rent(dataLength);
-            try
-            {
-                var dataSpan = rentedArray.AsSpan(0, dataLength);
-                if (!reader.TryCopyTo(dataSpan))
-                    throw new EndOfStreamException("Failed to read message data");
-                reader.Advance(dataLength);
-                // Copy to exact-size array since we can't return the rented array
-                var dataArray = dataSpan.ToArray();
-                data = dataArray.AsMemory();
-            }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(rentedArray);
-            }
+            var dataSpan = reader.ReadBytes(dataLength);
+            var dataArray = GC.AllocateUninitializedArray<byte>(dataLength);
+            dataSpan.CopyTo(dataArray);
+            data = dataArray;
         }
 
         var destinationUri = ReadCommonStringAsMemory(ref reader);
 
-        if (!reader.TryReadLittleEndian(out int hasDeliverByInt))
-            throw new EndOfStreamException("Failed to read DeliverBy flag");
-        var hasDeliverBy = Convert.ToBoolean(hasDeliverByInt);
         DateTime? deliverBy = null;
-        if (hasDeliverBy)
+        if (Convert.ToBoolean(reader.ReadInt32()))
         {
-            if (!reader.TryReadLittleEndian(out long deliverByBinary))
-                throw new EndOfStreamException("Failed to read DeliverBy");
-            deliverBy = DateTime.FromBinary(deliverByBinary).ToLocalTime();
+            deliverBy = DateTime.FromBinary(reader.ReadInt64()).ToLocalTime();
         }
 
-        if (!reader.TryReadLittleEndian(out int hasMaxAttemptsInt))
-            throw new EndOfStreamException("Failed to read MaxAttempts flag");
-        var hasMaxAttempts = Convert.ToBoolean(hasMaxAttemptsInt);
         int? maxAttempts = null;
-        if (hasMaxAttempts)
+        if (Convert.ToBoolean(reader.ReadInt32()))
         {
-            if (!reader.TryReadLittleEndian(out int maxAttemptsValue))
-                throw new EndOfStreamException("Failed to read MaxAttempts");
-            maxAttempts = maxAttemptsValue;
+            maxAttempts = reader.ReadInt32();
         }
 
-        var msg = new Message(
+        return new Message(
             id: id,
             data: data,
             queue: queue,
@@ -236,22 +208,16 @@ public class MessageSerializer : IMessageSerializer
             maxAttempts: maxAttempts,
             headers: headers
         );
-
-        return msg;
     }
 
-
-    private FixedHeaders ReadFixedHeadersEfficient(ref SequenceReader<byte> reader)
+    private FixedHeaders ReadFixedHeaders(ref SpanReader reader)
     {
-        if (!reader.TryReadLittleEndian(out int headerCount))
-            throw new EndOfStreamException("Failed to read header count");
-
+        var headerCount = reader.ReadInt32();
         if (headerCount == 0)
             return default;
 
         var maxHeaders = Math.Min(headerCount, 4);
 
-        // Read headers directly without intermediate array allocation
         ReadOnlyMemory<char> key0 = default, value0 = default;
         ReadOnlyMemory<char> key1 = default, value1 = default;
         ReadOnlyMemory<char> key2 = default, value2 = default;
@@ -259,8 +225,8 @@ public class MessageSerializer : IMessageSerializer
 
         if (maxHeaders > 0)
         {
-            key0 = ReadCommonStringAsMemory(ref reader);   // Cache keys (likely to repeat)
-            value0 = ReadStringAsMemory(ref reader);       // Don't cache values (arbitrary)
+            key0 = ReadCommonStringAsMemory(ref reader);
+            value0 = ReadStringAsMemory(ref reader);
         }
         if (maxHeaders > 1)
         {
@@ -278,11 +244,139 @@ public class MessageSerializer : IMessageSerializer
             value3 = ReadStringAsMemory(ref reader);
         }
 
-        // Skip remaining headers if more than 4
         for (var i = 4; i < headerCount; i++)
         {
-            ReadCommonStringAsMemory(ref reader); // key
-            ReadStringAsMemory(ref reader);       // value - don't cache
+            reader.SkipCompressedString();
+            reader.SkipCompressedString();
+        }
+
+        return FixedHeaders.CreateDirect(key0, value0, key1, value1, key2, value2, key3, value3);
+    }
+
+    private ReadOnlyMemory<char> ReadCommonStringAsMemory(ref SpanReader reader)
+    {
+        var length = reader.Read7BitEncodedInt();
+        if (length == 0)
+            return string.Empty.AsMemory();
+
+        var utf8Bytes = reader.ReadBytes(length);
+        return InternUtf8(utf8Bytes).AsMemory();
+    }
+
+    private static ReadOnlyMemory<char> ReadStringAsMemory(ref SpanReader reader)
+    {
+        var length = reader.Read7BitEncodedInt();
+        if (length == 0)
+            return string.Empty.AsMemory();
+
+        return Encoding.UTF8.GetString(reader.ReadBytes(length)).AsMemory();
+    }
+
+    private Message ReadMessage(ref SequenceReader<byte> reader)
+    {
+        var id = new MessageId
+        {
+            SourceInstanceId = ReadGuid(ref reader),
+            MessageIdentifier = ReadGuid(ref reader)
+        };
+
+        var queue = ReadCommonStringAsMemory(ref reader);
+        var subQueue = ReadCommonStringAsMemory(ref reader);
+
+        if (!reader.TryReadLittleEndian(out long sentAtBinary))
+            throw new EndOfStreamException("Failed to read SentAt");
+        var sentAt = DateTime.FromBinary(sentAtBinary);
+
+        var headers = ReadFixedHeadersEfficient(ref reader);
+
+        if (!reader.TryReadLittleEndian(out int dataLength))
+            throw new EndOfStreamException("Failed to read data length");
+
+        ReadOnlyMemory<byte> data = default;
+        if (dataLength > 0)
+        {
+            var dataArray = GC.AllocateUninitializedArray<byte>(dataLength);
+            if (!reader.TryCopyTo(dataArray))
+                throw new EndOfStreamException("Failed to read message data");
+            reader.Advance(dataLength);
+            data = dataArray;
+        }
+
+        var destinationUri = ReadCommonStringAsMemory(ref reader);
+
+        if (!reader.TryReadLittleEndian(out int hasDeliverByInt))
+            throw new EndOfStreamException("Failed to read DeliverBy flag");
+        DateTime? deliverBy = null;
+        if (Convert.ToBoolean(hasDeliverByInt))
+        {
+            if (!reader.TryReadLittleEndian(out long deliverByBinary))
+                throw new EndOfStreamException("Failed to read DeliverBy");
+            deliverBy = DateTime.FromBinary(deliverByBinary).ToLocalTime();
+        }
+
+        if (!reader.TryReadLittleEndian(out int hasMaxAttemptsInt))
+            throw new EndOfStreamException("Failed to read MaxAttempts flag");
+        int? maxAttempts = null;
+        if (Convert.ToBoolean(hasMaxAttemptsInt))
+        {
+            if (!reader.TryReadLittleEndian(out int maxAttemptsValue))
+                throw new EndOfStreamException("Failed to read MaxAttempts");
+            maxAttempts = maxAttemptsValue;
+        }
+
+        return new Message(
+            id: id,
+            data: data,
+            queue: queue,
+            sentAt: sentAt,
+            subQueue: subQueue,
+            destinationUri: destinationUri,
+            deliverBy: deliverBy,
+            maxAttempts: maxAttempts,
+            headers: headers
+        );
+    }
+
+    private FixedHeaders ReadFixedHeadersEfficient(ref SequenceReader<byte> reader)
+    {
+        if (!reader.TryReadLittleEndian(out int headerCount))
+            throw new EndOfStreamException("Failed to read header count");
+
+        if (headerCount == 0)
+            return default;
+
+        var maxHeaders = Math.Min(headerCount, 4);
+
+        ReadOnlyMemory<char> key0 = default, value0 = default;
+        ReadOnlyMemory<char> key1 = default, value1 = default;
+        ReadOnlyMemory<char> key2 = default, value2 = default;
+        ReadOnlyMemory<char> key3 = default, value3 = default;
+
+        if (maxHeaders > 0)
+        {
+            key0 = ReadCommonStringAsMemory(ref reader);
+            value0 = ReadStringAsMemory(ref reader);
+        }
+        if (maxHeaders > 1)
+        {
+            key1 = ReadCommonStringAsMemory(ref reader);
+            value1 = ReadStringAsMemory(ref reader);
+        }
+        if (maxHeaders > 2)
+        {
+            key2 = ReadCommonStringAsMemory(ref reader);
+            value2 = ReadStringAsMemory(ref reader);
+        }
+        if (maxHeaders > 3)
+        {
+            key3 = ReadCommonStringAsMemory(ref reader);
+            value3 = ReadStringAsMemory(ref reader);
+        }
+
+        for (var i = 4; i < headerCount; i++)
+        {
+            ReadStringAsMemory(ref reader);
+            ReadStringAsMemory(ref reader);
         }
 
         return FixedHeaders.CreateDirect(key0, value0, key1, value1, key2, value2, key3, value3);
@@ -313,33 +407,70 @@ public class MessageSerializer : IMessageSerializer
 
     private ReadOnlyMemory<char> ReadCommonStringAsMemory(ref SequenceReader<byte> reader)
     {
-        var str = ReadCompressedString(ref reader);
+        var length = Read7BitEncodedInt(ref reader);
+        if (length == 0)
+            return string.Empty.AsMemory();
 
-        // For common strings, return the cached version's memory
-        var memory = str.AsMemory();
-        if (_commonStrings.TryGetValue(memory, out var commonString))
+        if (length <= 256)
         {
-            return commonString.AsMemory();
+            Span<byte> utf8Bytes = stackalloc byte[length];
+            if (!reader.TryCopyTo(utf8Bytes))
+                throw new EndOfStreamException("Failed to read string bytes");
+            reader.Advance(length);
+            return InternUtf8(utf8Bytes).AsMemory();
         }
 
-        // Cache new string and return its memory (only if cache isn't too large)
+        var rentedArray = ArrayPool<byte>.Shared.Rent(length);
+        try
+        {
+            var utf8Bytes = rentedArray.AsSpan(0, length);
+            if (!reader.TryCopyTo(utf8Bytes))
+                throw new EndOfStreamException("Failed to read string bytes");
+            reader.Advance(length);
+            return InternUtf8(utf8Bytes).AsMemory();
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rentedArray);
+        }
+    }
+
+    private string InternUtf8(ReadOnlySpan<byte> utf8Bytes)
+    {
+        // Decode into stack buffer and look up via AlternateLookup to avoid string allocation on cache hits
+        var maxChars = Encoding.UTF8.GetMaxCharCount(utf8Bytes.Length);
+        if (maxChars <= 256)
+        {
+            Span<char> charBuffer = stackalloc char[maxChars];
+            var charCount = Encoding.UTF8.GetChars(utf8Bytes, charBuffer);
+            var charSpan = charBuffer[..charCount];
+            var lookup = _commonStrings.GetAlternateLookup<ReadOnlySpan<char>>();
+            if (lookup.TryGetValue(charSpan, out var cached))
+                return cached;
+
+            var created = new string(charSpan);
+            if (_commonStrings.Count < MaxCacheSize)
+                _commonStrings.TryAdd(created, created);
+            return created;
+        }
+
+        var str = Encoding.UTF8.GetString(utf8Bytes);
+        if (_commonStrings.TryGetValue(str, out var existing))
+            return existing;
+
         if (_commonStrings.Count < MaxCacheSize)
-        {
-            _commonStrings[memory] = str;
-        }
-        return memory;
+            _commonStrings.TryAdd(str, str);
+        return str;
     }
 
     private static ReadOnlyMemory<char> ReadStringAsMemory(ref SequenceReader<byte> reader)
     {
-        // Read string without caching - for arbitrary values like header values
         var str = ReadCompressedString(ref reader);
         return str.AsMemory();
     }
 
     // ═══════════════════════════════════════════════════════════════════
     // 7-bit encoding helpers (same format as BinaryReader/BinaryWriter)
-    // This is compatible with DotNext's LengthFormat.Compressed
     // ═══════════════════════════════════════════════════════════════════
 
     private static void WriteLittleEndian(IBufferWriter<byte> writer, int value)
@@ -358,7 +489,7 @@ public class MessageSerializer : IMessageSerializer
 
     private static void WriteCompressedString(IBufferWriter<byte> writer, ReadOnlySpan<char> value)
     {
-        int byteCount = Encoding.UTF8.GetByteCount(value);
+        var byteCount = Encoding.UTF8.GetByteCount(value);
         Write7BitEncodedInt(writer, byteCount);
 
         if (byteCount > 0)
@@ -372,8 +503,8 @@ public class MessageSerializer : IMessageSerializer
     private static void Write7BitEncodedInt(IBufferWriter<byte> writer, int value)
     {
         Span<byte> buffer = stackalloc byte[5]; // Max 5 bytes for 32-bit int
-        int index = 0;
-        uint v = (uint)value;
+        var index = 0;
+        var v = (uint)value;
         while (v > 0x7F)
         {
             buffer[index++] = (byte)(v | 0x80);
@@ -385,11 +516,10 @@ public class MessageSerializer : IMessageSerializer
 
     private static string ReadCompressedString(ref SequenceReader<byte> reader)
     {
-        int length = Read7BitEncodedInt(ref reader);
+        var length = Read7BitEncodedInt(ref reader);
         if (length == 0)
             return string.Empty;
 
-        // Use stackalloc for small strings, array for larger ones
         if (length <= 256)
         {
             Span<byte> utf8Bytes = stackalloc byte[length];
@@ -398,28 +528,26 @@ public class MessageSerializer : IMessageSerializer
             reader.Advance(length);
             return Encoding.UTF8.GetString(utf8Bytes);
         }
-        else
+
+        var rentedArray = ArrayPool<byte>.Shared.Rent(length);
+        try
         {
-            var rentedArray = ArrayPool<byte>.Shared.Rent(length);
-            try
-            {
-                var utf8Bytes = rentedArray.AsSpan(0, length);
-                if (!reader.TryCopyTo(utf8Bytes))
-                    throw new EndOfStreamException("Failed to read string bytes");
-                reader.Advance(length);
-                return Encoding.UTF8.GetString(utf8Bytes);
-            }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(rentedArray);
-            }
+            var utf8Bytes = rentedArray.AsSpan(0, length);
+            if (!reader.TryCopyTo(utf8Bytes))
+                throw new EndOfStreamException("Failed to read string bytes");
+            reader.Advance(length);
+            return Encoding.UTF8.GetString(utf8Bytes);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rentedArray);
         }
     }
 
     private static int Read7BitEncodedInt(ref SequenceReader<byte> reader)
     {
-        int result = 0;
-        int shift = 0;
+        var result = 0;
+        var shift = 0;
         byte b;
         do
         {
@@ -429,5 +557,71 @@ public class MessageSerializer : IMessageSerializer
             shift += 7;
         } while ((b & 0x80) != 0 && shift < 35);
         return result;
+    }
+
+    private ref struct SpanReader(ReadOnlySpan<byte> buffer)
+    {
+        private readonly ReadOnlySpan<byte> _buffer = buffer;
+        private int _position;
+
+        public int ReadInt32()
+        {
+            if (_position + sizeof(int) > _buffer.Length)
+                throw new EndOfStreamException("Failed to read Int32");
+            var value = BinaryPrimitives.ReadInt32LittleEndian(_buffer[_position..]);
+            _position += sizeof(int);
+            return value;
+        }
+
+        public long ReadInt64()
+        {
+            if (_position + sizeof(long) > _buffer.Length)
+                throw new EndOfStreamException("Failed to read Int64");
+            var value = BinaryPrimitives.ReadInt64LittleEndian(_buffer[_position..]);
+            _position += sizeof(long);
+            return value;
+        }
+
+        public Guid ReadGuid()
+        {
+            if (_position + 16 > _buffer.Length)
+                throw new EndOfStreamException("Failed to read GUID");
+            var value = new Guid(_buffer.Slice(_position, 16));
+            _position += 16;
+            return value;
+        }
+
+        public ReadOnlySpan<byte> ReadBytes(int length)
+        {
+            if (length < 0 || _position + length > _buffer.Length)
+                throw new EndOfStreamException("Failed to read bytes");
+            var slice = _buffer.Slice(_position, length);
+            _position += length;
+            return slice;
+        }
+
+        public int Read7BitEncodedInt()
+        {
+            var result = 0;
+            var shift = 0;
+            byte b;
+            do
+            {
+                if (_position >= _buffer.Length)
+                    throw new EndOfStreamException("Failed to read 7-bit encoded int");
+                b = _buffer[_position++];
+                result |= (b & 0x7F) << shift;
+                shift += 7;
+            } while ((b & 0x80) != 0 && shift < 35);
+            return result;
+        }
+
+        public void SkipCompressedString()
+        {
+            var length = Read7BitEncodedInt();
+            if (length < 0 || _position + length > _buffer.Length)
+                throw new EndOfStreamException("Failed to skip string bytes");
+            _position += length;
+        }
     }
 }

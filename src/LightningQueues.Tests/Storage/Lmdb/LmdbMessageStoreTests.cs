@@ -13,7 +13,7 @@ public class LmdbMessageStoreTests : TestBase
         {
             store.CreateQueue("test2");
             store.CreateQueue("test3");
-            store.GetAllQueues().SequenceEqual(new[] { "test", "test2", "test3" }).ShouldBeTrue();
+            store.GetAllQueues().SequenceEqual(["test", "test2", "test3"]).ShouldBeTrue();
         });
     }
 

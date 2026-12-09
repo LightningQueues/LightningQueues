@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Threading;
 using LightningDB;
@@ -143,22 +144,10 @@ public static class SequentialKeyGenerator
             throw new ArgumentException("Destination must be at least 16 bytes", nameof(destination));
 
         // Timestamp in ticks (big-endian for correct sort order)
-        var ticks = DateTime.UtcNow.Ticks;
-        destination[0] = (byte)(ticks >> 56);
-        destination[1] = (byte)(ticks >> 48);
-        destination[2] = (byte)(ticks >> 40);
-        destination[3] = (byte)(ticks >> 32);
-        destination[4] = (byte)(ticks >> 24);
-        destination[5] = (byte)(ticks >> 16);
-        destination[6] = (byte)(ticks >> 8);
-        destination[7] = (byte)ticks;
+        BinaryPrimitives.WriteInt64BigEndian(destination, DateTime.UtcNow.Ticks);
 
         // Counter (big-endian for correct sort order)
-        var count = (uint)Interlocked.Increment(ref _counter);
-        destination[8] = (byte)(count >> 24);
-        destination[9] = (byte)(count >> 16);
-        destination[10] = (byte)(count >> 8);
-        destination[11] = (byte)count;
+        BinaryPrimitives.WriteUInt32BigEndian(destination[8..], (uint)Interlocked.Increment(ref _counter));
 
         // Instance ID
         InstanceBytes.CopyTo(destination.Slice(12, 4));

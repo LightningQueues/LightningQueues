@@ -49,11 +49,16 @@ public abstract class ProtocolBase(ILogger logger)
         }
     }
 
-    protected static bool SequenceEqual(ref ReadOnlySequence<byte> sequence, byte[] target)
+    protected static bool SequenceEqual(ref ReadOnlySequence<byte> sequence, ReadOnlySpan<byte> target)
     {
-        var targetSpan = target.AsSpan();
-        Span<byte> sequenceSpan = stackalloc byte[targetSpan.Length];
-        sequence.CopyTo(sequenceSpan);
-        return targetSpan.SequenceEqual(sequenceSpan);
+        if (sequence.Length < target.Length)
+            return false;
+
+        if (sequence.FirstSpan.Length >= target.Length)
+            return sequence.FirstSpan[..target.Length].SequenceEqual(target);
+
+        Span<byte> sequenceSpan = stackalloc byte[target.Length];
+        sequence.Slice(0, target.Length).CopyTo(sequenceSpan);
+        return target.SequenceEqual(sequenceSpan);
     }
 }

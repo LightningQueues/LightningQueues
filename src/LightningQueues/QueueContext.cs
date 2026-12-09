@@ -1,196 +1,77 @@
 ﻿using System;
 using System.Collections.Generic;
-using LightningQueues.Storage;
-using LightningQueues.Storage.LMDB;
 
 namespace LightningQueues;
 
-internal class QueueContext : IQueueContext
+internal sealed class QueueContext(Queue queue, Message message) : IQueueContext
 {
-    private readonly Queue _queue;
-    private readonly Message _message;
-    private readonly List<IQueueAction> _queueActions;
-
-    internal QueueContext(Queue queue, Message message)
-    {
-        _queue = queue;
-        _message = message;
-        _queueActions = new List<IQueueAction>();
-    }
+    private readonly List<QueueAction> _queueActions = [];
 
     public void CommitChanges()
     {
-        using var transaction = _queue.Store.BeginTransaction();
+        using var transaction = queue.Store.BeginTransaction();
         foreach (var action in _queueActions)
         {
-            action.Execute(transaction);
+            switch (action)
+            {
+                case SendAction(var outgoing):
+                    queue.Store.StoreOutgoing(transaction, outgoing);
+                    break;
+                case EnqueueAction(var incoming):
+                    queue.Store.StoreIncoming(transaction, incoming);
+                    break;
+                case MoveAction(var queueName):
+                    queue.Store.MoveToQueue(transaction, queueName, message);
+                    break;
+                case SuccessAction:
+                    queue.Store.SuccessfullyReceived(transaction, message);
+                    break;
+                case ReceiveLaterTimeSpanAction or ReceiveLaterDateTimeOffsetAction:
+                    break;
+            }
         }
         transaction.Commit();
 
         foreach (var action in _queueActions)
         {
-            action.Success();
+            switch (action)
+            {
+                case ReceiveLaterTimeSpanAction(var delay):
+                    queue.ReceiveLater(message, delay);
+                    break;
+                case ReceiveLaterDateTimeOffsetAction(var time):
+                    queue.ReceiveLater(message, time);
+                    break;
+                case SendAction or EnqueueAction or MoveAction or SuccessAction:
+                    break;
+            }
         }
     }
 
-    public void Send(Message message)
-    {
-        _queueActions.Add(new SendAction(this, message));
-    }
+    public void Send(Message outgoing) => _queueActions.Add(new SendAction(outgoing));
 
-    public void ReceiveLater(TimeSpan timeSpan)
-    {
-        _queueActions.Add(new ReceiveLaterTimeSpanAction(this, timeSpan));
-    }
+    public void ReceiveLater(TimeSpan timeSpan) => _queueActions.Add(new ReceiveLaterTimeSpanAction(timeSpan));
 
-    public void ReceiveLater(DateTimeOffset time)
-    {
-        _queueActions.Add(new ReceiveLaterDateTimeOffsetAction(this, time));
-    }
+    public void ReceiveLater(DateTimeOffset time) => _queueActions.Add(new ReceiveLaterDateTimeOffsetAction(time));
 
-    public void SuccessfullyReceived()
-    {
-        _queueActions.Add(new SuccessAction(this));
-    }
+    public void SuccessfullyReceived() => _queueActions.Add(new SuccessAction());
 
-    public void MoveTo(string queueName)
-    {
-        _queueActions.Add(new MoveAction(this, queueName));
-    }
+    public void MoveTo(string queueName) => _queueActions.Add(new MoveAction(queueName));
 
-    public void Enqueue(Message message)
-    {
-        _queueActions.Add(new EnqueueAction(this, message));
-    }
+    public void Enqueue(Message incoming) => _queueActions.Add(new EnqueueAction(incoming));
 
-    private interface IQueueAction
-    {
-        void Execute(LmdbTransaction transaction);
-        void Success();
-    }
+    private readonly record struct SendAction(Message Message);
+    private readonly record struct EnqueueAction(Message Message);
+    private readonly record struct MoveAction(string QueueName);
+    private readonly record struct SuccessAction;
+    private readonly record struct ReceiveLaterTimeSpanAction(TimeSpan Delay);
+    private readonly record struct ReceiveLaterDateTimeOffsetAction(DateTimeOffset Time);
 
-    private class SendAction : IQueueAction
-    {
-        private readonly QueueContext _context;
-        private readonly Message _message;
-
-        public SendAction(QueueContext context, Message message)
-        {
-            _context = context;
-            _message = message;
-        }
-
-        public void Execute(LmdbTransaction transaction)
-        {
-            _context._queue.Store.StoreOutgoing(transaction, _message);
-        }
-
-        public void Success()
-        {
-        }
-    }
-
-    private class EnqueueAction : IQueueAction
-    {
-        private readonly QueueContext _context;
-        private readonly Message _message;
-
-        public EnqueueAction(QueueContext context, Message message)
-        {
-            _context = context;
-            _message = message;
-        }
-
-        public void Execute(LmdbTransaction transaction)
-        {
-            _context._queue.Store.StoreIncoming(transaction, _message);
-        }
-
-        public void Success()
-        {
-        }
-    }
-
-    private class MoveAction : IQueueAction
-    {
-        private readonly QueueContext _context;
-        private readonly string _queueName;
-
-        public MoveAction(QueueContext context, string queueName)
-        {
-            _context = context;
-            _queueName = queueName;
-        }
-
-        public void Execute(LmdbTransaction transaction)
-        {
-            _context._queue.Store.MoveToQueue(transaction, _queueName, _context._message);
-        }
-
-        public void Success()
-        {
-        }
-    }
-
-    private class SuccessAction : IQueueAction
-    {
-        private readonly QueueContext _context;
-
-        public SuccessAction(QueueContext context)
-        {
-            _context = context;
-        }
-
-        public void Execute(LmdbTransaction transaction)
-        {
-            _context._queue.Store.SuccessfullyReceived(transaction, _context._message);
-        }
-
-        public void Success()
-        {
-        }
-    }
-
-    private class ReceiveLaterTimeSpanAction : IQueueAction
-    {
-        private readonly QueueContext _context;
-        private readonly TimeSpan _timeSpan;
-
-        public ReceiveLaterTimeSpanAction(QueueContext context, TimeSpan timeSpan)
-        {
-            _context = context;
-            _timeSpan = timeSpan;
-        }
-
-        public void Execute(LmdbTransaction transaction)
-        {
-        }
-
-        public void Success()
-        {
-            _context._queue.ReceiveLater(_context._message, _timeSpan);
-        }
-    }
-
-    private class ReceiveLaterDateTimeOffsetAction : IQueueAction
-    {
-        private readonly QueueContext _context;
-        private readonly DateTimeOffset _time;
-
-        public ReceiveLaterDateTimeOffsetAction(QueueContext context, DateTimeOffset time)
-        {
-            _context = context;
-            _time = time;
-        }
-
-
-        public void Execute(LmdbTransaction transaction)
-        {
-        }
-
-        public void Success()
-        {
-            _context._queue.ReceiveLater(_context._message, _time);
-        }
-    }
+    private union QueueAction(
+        SendAction,
+        EnqueueAction,
+        MoveAction,
+        SuccessAction,
+        ReceiveLaterTimeSpanAction,
+        ReceiveLaterDateTimeOffsetAction);
 }

@@ -8,35 +8,38 @@ namespace LightningQueues.Net.Tcp;
 
 public static class NetExtensions
 {
-    public static async ValueTask<List<T>> ReadBatchAsync<T>(this ChannelReader<T> channelReader,
-        int batchSize, TimeSpan timeout, CancellationToken cancellationToken = default)
+    extension<T>(ChannelReader<T> channelReader)
     {
-        ArgumentNullException.ThrowIfNull(channelReader);
-        if (batchSize < 1) throw new ArgumentOutOfRangeException(nameof(batchSize));
-        if (timeout < TimeSpan.Zero)
-            throw new ArgumentOutOfRangeException(nameof(timeout));
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        linked.CancelAfter(timeout);
-        List<T> buffer = new();
-        while (true)
+        public async ValueTask<List<T>> ReadBatchAsync(
+            int batchSize, TimeSpan timeout, CancellationToken cancellationToken = default)
         {
-            var token = buffer.Count == 0 ? cancellationToken : linked.Token;
-            T item;
-            try
+            ArgumentNullException.ThrowIfNull(channelReader);
+            ArgumentOutOfRangeException.ThrowIfLessThan(batchSize, 1);
+            ArgumentOutOfRangeException.ThrowIfLessThan(timeout, TimeSpan.Zero);
+
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            linked.CancelAfter(timeout);
+            List<T> buffer = [with(batchSize)];
+            while (true)
             {
-                item = await channelReader.ReadAsync(token).ConfigureAwait(false);
+                var token = buffer.Count == 0 ? cancellationToken : linked.Token;
+                T item;
+                try
+                {
+                    item = await channelReader.ReadAsync(token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    break; // The cancellation was induced by timeout (ignore it)
+                }
+                catch (ChannelClosedException)
+                {
+                    break; // We are already persistent, will recover on the next start
+                }
+                buffer.Add(item);
+                if (buffer.Count >= batchSize) break;
             }
-            catch (OperationCanceledException) when (token.IsCancellationRequested)
-            {
-                break; // The cancellation was induced by timeout (ignore it)
-            }
-            catch (ChannelClosedException)
-            {
-                break; // We are already persistent, will recover on the next start
-            }
-            buffer.Add(item);
-            if (buffer.Count >= batchSize) break;
+            return buffer;
         }
-        return buffer;
     }
 }

@@ -4,25 +4,25 @@
     <Description>LightningQueues</Description>
     <VersionPrefix>0.6.0</VersionPrefix>
     <Authors>Corey Kaylor</Authors>
-    <TargetFramework>net10.0</TargetFramework>
-    <LangVersion>14</LangVersion>
+    <TargetFramework>net11.0</TargetFramework>
+    <LangVersion>15</LangVersion>
     <Nullable>enable</Nullable>
     <AssemblyName>LightningQueues</AssemblyName>
     <PackageId>LightningQueues</PackageId>
-    <PackageIconUrl>https://raw.githubusercontent.com/LightningQueues/LightningQueues/refs/heads/main/lighting-qqqs.png</PackageIconUrl>
+    <PackageIcon>lighting-qqqs.png</PackageIcon>
     <PackageTags>queue;lightning;messaging;store-and-forward;</PackageTags>
     <PackageProjectUrl>https://github.com/LightningQueues/LightningQueues</PackageProjectUrl>
-    <PackageLicenseUrl>https://github.com/LightningQueues/LightningQueues/blob/main/LICENSE</PackageLicenseUrl>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>readme.md</PackageReadmeFile>
   </PropertyGroup>
   
   <ItemGroup>
     <None Include="$(MSBuildThisFileDirectory)..\..\readme.md" Pack="true" Visible="false" PackagePath="\" />
+    <None Include="$(MSBuildThisFileDirectory)..\..\lighting-qqqs.png" Pack="true" Visible="false" PackagePath="\" />
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.Extensions.Logging" Version="9.0.5" />
-    <PackageReference Include="LightningDB" Version="0.21.0" />
+    <PackageReference Include="LightningDB" Version="0.24.0" />
   </ItemGroup>
 
 </Project>

@@ -2,13 +2,8 @@ using System;
 
 namespace LightningQueues.Storage;
 
-public class QueueDoesNotExistException : Exception
+public class QueueDoesNotExistException(string queueName, Exception? inner = null)
+    : Exception($"Queue: {queueName} does not exist", inner)
 {
-    public QueueDoesNotExistException(string queueName, Exception? inner = null)
-        : base($"Queue: {queueName} does not exist", inner)
-    {
-        QueueName = queueName;
-    }
-
-    public string QueueName { get; }
+    public string QueueName { get; } = queueName;
 }

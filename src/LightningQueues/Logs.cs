@@ -4,204 +4,162 @@ using Microsoft.Extensions.Logging;
 
 namespace LightningQueues;
 
-internal static class Logs
+internal static partial class Logs
 {
-    //Sender
-    private static readonly Action<ILogger, Exception?> SenderWritingMessageBatchDefinition =
-        LoggerMessage.Define(LogLevel.Debug, QueueEvents.Sender, "Writing message batch to destination");
-    public static void SenderWritingMessageBatch(this ILogger logger) =>
-        SenderWritingMessageBatchDefinition(logger, null);
-    private static readonly Action<ILogger, Exception?> SenderSuccessfullyWroteMessageBatchDefinition =
-        LoggerMessage.Define(LogLevel.Debug, QueueEvents.Sender, "Successfully wrote message batch to destination");
-    public static void SenderSuccessfullyWroteMessageBatch(this ILogger logger) =>
-        SenderSuccessfullyWroteMessageBatchDefinition(logger, null);
+    // Sender
+    [LoggerMessage(EventId = QueueEvents.Sender, Level = LogLevel.Debug,
+        Message = "Writing message batch to destination")]
+    public static partial void SenderWritingMessageBatch(this ILogger logger);
 
-    private static readonly Action<ILogger, Exception?> SenderSuccessfullyReadReceivedDefinition =
-        LoggerMessage.Define(LogLevel.Debug, QueueEvents.Sender, "Successfully read received message");
-    public static void SenderSuccessfullyReadReceived(this ILogger logger) =>
-        SenderSuccessfullyReadReceivedDefinition(logger, null);
+    [LoggerMessage(EventId = QueueEvents.Sender + 1, Level = LogLevel.Debug,
+        Message = "Successfully wrote message batch to destination")]
+    public static partial void SenderSuccessfullyWroteMessageBatch(this ILogger logger);
 
-    private static readonly Action<ILogger, Exception?> SenderSuccessfullyWroteAcknowledgementDefinition =
-        LoggerMessage.Define(LogLevel.Debug, QueueEvents.Sender, "Successfully wrote acknowledgement");
-    public static void SenderSuccessfullyWroteAcknowledgement(this ILogger logger) =>
-        SenderSuccessfullyWroteAcknowledgementDefinition(logger, null);
+    [LoggerMessage(EventId = QueueEvents.Sender + 2, Level = LogLevel.Debug,
+        Message = "Successfully read received message")]
+    public static partial void SenderSuccessfullyReadReceived(this ILogger logger);
 
-    private static readonly Action<ILogger, Exception?> SenderStorageSuccessfullySentDefinition =
-        LoggerMessage.Define(LogLevel.Debug, QueueEvents.Sender, "Stored that messages were successful");
-    public static void SenderStorageSuccessfullySent(this ILogger logger) =>
-        SenderStorageSuccessfullySentDefinition(logger, null);
-    
-    private static readonly Action<ILogger, Uri, Exception?> SenderQueueDoesNotExistErrorDefinition =
-        LoggerMessage.Define<Uri>(LogLevel.Error, QueueEvents.Sender, "Queue does not exist at {Uri}");
-    public static void SenderQueueDoesNotExistError(this ILogger logger, Uri uri, Exception ex) =>
-        SenderQueueDoesNotExistErrorDefinition(logger, uri, ex);
+    [LoggerMessage(EventId = QueueEvents.Sender + 3, Level = LogLevel.Debug,
+        Message = "Successfully wrote acknowledgement")]
+    public static partial void SenderSuccessfullyWroteAcknowledgement(this ILogger logger);
 
-    private static readonly Action<ILogger, Uri, Exception?> SenderSendingErrorDefinition =
-        LoggerMessage.Define<Uri>(LogLevel.Error, QueueEvents.Sender, "Failed to send messages to {Uri}");
-    public static void SenderSendingError(this ILogger logger, Uri uri, Exception ex) =>
-        SenderSendingErrorDefinition(logger, uri, ex);
+    [LoggerMessage(EventId = QueueEvents.Sender + 4, Level = LogLevel.Debug,
+        Message = "Stored that messages were successful")]
+    public static partial void SenderStorageSuccessfullySent(this ILogger logger);
 
-    private static readonly Action<ILogger, Exception?> SenderSendingLoopErrorDefinition =
-        LoggerMessage.Define(LogLevel.Error, QueueEvents.Sender, "Failed to send messages in message loop");
-    public static void SenderSendingLoopError(this ILogger logger, Exception ex) =>
-        SenderSendingLoopErrorDefinition(logger, ex);
+    [LoggerMessage(EventId = QueueEvents.Sender + 5, Level = LogLevel.Error,
+        Message = "Queue does not exist at {Uri}")]
+    public static partial void SenderQueueDoesNotExistError(this ILogger logger, Uri uri, Exception ex);
 
-    private static readonly Action<ILogger, Exception?> SenderDisposingDefinition =
-        LoggerMessage.Define(LogLevel.Debug, QueueEvents.Sender, "Disposing Sender");
-    public static void SenderDisposing(this ILogger logger) =>
-        SenderDisposingDefinition(logger, null);
+    [LoggerMessage(EventId = QueueEvents.Sender + 6, Level = LogLevel.Error,
+        Message = "Failed to send messages to {Uri}")]
+    public static partial void SenderSendingError(this ILogger logger, Uri uri, Exception ex);
 
-    private static readonly Action<ILogger, Exception?> SenderDisposalErrorDefinition =
-        LoggerMessage.Define(LogLevel.Debug, QueueEvents.Sender, "Error during sender disposal");
-    public static void SenderDisposalError(this ILogger logger, Exception ex) =>
-        SenderDisposalErrorDefinition(logger, ex);
-    //End Sender
+    [LoggerMessage(EventId = QueueEvents.Sender + 7, Level = LogLevel.Error,
+        Message = "Failed to send messages in message loop")]
+    public static partial void SenderSendingLoopError(this ILogger logger, Exception ex);
 
-    //Receiver
-    private static readonly Action<ILogger, int, Exception?> ReceiverReceivedLengthDefinition =
-        LoggerMessage.Define<int>(LogLevel.Debug, QueueEvents.Receiver, "Received length value of {Length}");
-    public static void ReceiverReceivedLength(this ILogger logger, int length) =>
-        ReceiverReceivedLengthDefinition(logger, length, null);
+    [LoggerMessage(EventId = QueueEvents.Sender + 8, Level = LogLevel.Debug,
+        Message = "Disposing Sender")]
+    public static partial void SenderDisposing(this ILogger logger);
 
-    private static readonly Action<ILogger, EndPoint, Exception?> ReceiverErrorReceivingMessagesDefinition =
-        LoggerMessage.Define<EndPoint>(LogLevel.Debug, QueueEvents.Receiver, "Error reading messages from {Endpoint}");
-    public static void ReceiverErrorReadingMessages(this ILogger logger, EndPoint endPoint, Exception ex) =>
-        ReceiverErrorReceivingMessagesDefinition(logger, endPoint, ex);
+    [LoggerMessage(EventId = QueueEvents.Sender + 9, Level = LogLevel.Debug,
+        Message = "Error during sender disposal")]
+    public static partial void SenderDisposalError(this ILogger logger, Exception ex);
 
-    private static readonly Action<ILogger, Exception?> ReceiverDisposingDefinition =
-        LoggerMessage.Define(LogLevel.Debug, QueueEvents.Receiver, "Receiver Disposing");
-    public static void ReceiverDisposing(this ILogger logger) =>
-        ReceiverDisposingDefinition(logger, null);
+    // Receiver
+    [LoggerMessage(EventId = QueueEvents.Receiver, Level = LogLevel.Debug,
+        Message = "Received length value of {Length}")]
+    public static partial void ReceiverReceivedLength(this ILogger logger, int length);
 
-    private static readonly Action<ILogger, Exception?> ReceiverAcceptErrorDefinition =
-        LoggerMessage.Define(LogLevel.Error, QueueEvents.Receiver, "Error accepting socket");
-    public static void ReceiverAcceptError(this ILogger logger, Exception ex) =>
-        ReceiverAcceptErrorDefinition(logger, ex);
+    [LoggerMessage(EventId = QueueEvents.Receiver + 1, Level = LogLevel.Debug,
+        Message = "Error reading messages from {Endpoint}")]
+    public static partial void ReceiverErrorReadingMessages(this ILogger logger, EndPoint endpoint, Exception ex);
 
-    private static readonly Action<ILogger, Exception?> ReceiverDisposalErrorDefinition =
-        LoggerMessage.Define(LogLevel.Debug, QueueEvents.Receiver, "Error stopping listener during disposal");
-    public static void ReceiverDisposalError(this ILogger logger, Exception ex) =>
-        ReceiverDisposalErrorDefinition(logger, ex);
-    //End Receiver
-    
-    //Queue
-    private static readonly Action<ILogger, MessageId, string?, Exception?> QueueEnqueueDefinition =
-        LoggerMessage.Define<MessageId, string?>(LogLevel.Debug, QueueEvents.Receiver, "Enqueueing message {MessageId} to {QueueName}");
-    public static void QueueEnqueue(this ILogger logger, MessageId messageId, string? queueName) =>
-        QueueEnqueueDefinition(logger, messageId, queueName, null);
+    [LoggerMessage(EventId = QueueEvents.Receiver + 2, Level = LogLevel.Debug,
+        Message = "Receiver Disposing")]
+    public static partial void ReceiverDisposing(this ILogger logger);
 
-    private static readonly Action<ILogger, MessageId, TimeSpan, Exception?> QueueReceiveLaterDefinition =
-        LoggerMessage.Define<MessageId, TimeSpan>(LogLevel.Debug, QueueEvents.Receiver, "Delaying message {MessageId} until {DelayTime}");
-    public static void QueueReceiveLater(this ILogger logger, MessageId messageId, TimeSpan timeSpan) =>
-        QueueReceiveLaterDefinition(logger, messageId, timeSpan, null);
+    [LoggerMessage(EventId = QueueEvents.Receiver + 3, Level = LogLevel.Error,
+        Message = "Error accepting socket")]
+    public static partial void ReceiverAcceptError(this ILogger logger, Exception ex);
 
-    private static readonly Action<ILogger, MessageId, TimeSpan, Exception?> QueueErrorReceiveLaterDefinition =
-        LoggerMessage.Define<MessageId, TimeSpan>(LogLevel.Error, QueueEvents.Receiver, "Error delaying message {MessageId} until {DelayTime}");
-    public static void QueueErrorReceiveLater(this ILogger logger, MessageId messageId, TimeSpan timeSpan, Exception ex) =>
-        QueueErrorReceiveLaterDefinition(logger, messageId, timeSpan, ex);
+    [LoggerMessage(EventId = QueueEvents.Receiver + 4, Level = LogLevel.Debug,
+        Message = "Error stopping listener during disposal")]
+    public static partial void ReceiverDisposalError(this ILogger logger, Exception ex);
 
-    private static readonly Action<ILogger, int, Exception?> QueueSendBatchDefinition =
-        LoggerMessage.Define<int>(LogLevel.Debug, QueueEvents.Receiver, "Sending {MessageCount} messages");
-    public static void QueueSendBatch(this ILogger logger, int count) =>
-        QueueSendBatchDefinition(logger, count, null);
+    // Queue
+    [LoggerMessage(EventId = QueueEvents.Queue, Level = LogLevel.Debug,
+        Message = "Enqueueing message {MessageId} to {QueueName}")]
+    public static partial void QueueEnqueue(this ILogger logger, MessageId messageId, string? queueName);
 
-    private static readonly Action<ILogger, MessageId, Exception?> QueueSendDefinition =
-        LoggerMessage.Define<MessageId>(LogLevel.Debug, QueueEvents.Receiver, "Sending {MessageId}");
-    public static void QueueSend(this ILogger logger, MessageId id) =>
-        QueueSendDefinition(logger, id, null);
+    [LoggerMessage(EventId = QueueEvents.Queue + 1, Level = LogLevel.Debug,
+        Message = "Delaying message {MessageId} until {DelayTime}")]
+    public static partial void QueueReceiveLater(this ILogger logger, MessageId messageId, TimeSpan delayTime);
 
-    private static readonly Action<ILogger, MessageId, Exception?> QueueErrorSendDefinition =
-        LoggerMessage.Define<MessageId>(LogLevel.Error, QueueEvents.Receiver, "Error sending {MessageId}");
-    public static void QueueSendError(this ILogger logger, MessageId id, Exception ex) =>
-        QueueErrorSendDefinition(logger, id, ex);
+    [LoggerMessage(EventId = QueueEvents.Queue + 2, Level = LogLevel.Error,
+        Message = "Error delaying message {MessageId} until {DelayTime}")]
+    public static partial void QueueErrorReceiveLater(this ILogger logger, MessageId messageId, TimeSpan delayTime, Exception ex);
 
-    private static readonly Action<ILogger, Exception?> QueueDisposeDefinition =
-        LoggerMessage.Define(LogLevel.Debug, QueueEvents.Receiver, "Disposing queue");
-    public static void QueueDispose(this ILogger logger) =>
-        QueueDisposeDefinition(logger, null);
+    [LoggerMessage(EventId = QueueEvents.Queue + 3, Level = LogLevel.Debug,
+        Message = "Sending {MessageCount} messages")]
+    public static partial void QueueSendBatch(this ILogger logger, int messageCount);
 
-    private static readonly Action<ILogger, Exception?> QueueErrorDisposeDefinition =
-        LoggerMessage.Define(LogLevel.Error, QueueEvents.Receiver, "Error disposing queue");
-    public static void QueueDisposeError(this ILogger logger, Exception ex) =>
-        QueueErrorDisposeDefinition(logger, ex);
+    [LoggerMessage(EventId = QueueEvents.Queue + 4, Level = LogLevel.Debug,
+        Message = "Sending {MessageId}")]
+    public static partial void QueueSend(this ILogger logger, MessageId messageId);
 
-    private static readonly Action<ILogger, string, Exception?> QueueStartingReceiveDefinition =
-        LoggerMessage.Define<string>(LogLevel.Debug, QueueEvents.Receiver, "Start receiving for {Queue}");
-    public static void QueueStartReceiving(this ILogger logger, string queueName) =>
-        QueueStartingReceiveDefinition(logger, queueName, null);
+    [LoggerMessage(EventId = QueueEvents.Queue + 5, Level = LogLevel.Error,
+        Message = "Error sending {MessageId}")]
+    public static partial void QueueSendError(this ILogger logger, MessageId messageId, Exception ex);
 
-    private static readonly Action<ILogger, Exception?> QueueStartErrorDefinition =
-        LoggerMessage.Define(LogLevel.Error, QueueEvents.Receiver, "Error starting queue");
-    public static void QueueStartError(this ILogger logger, Exception ex) =>
-        QueueStartErrorDefinition(logger, ex);
+    [LoggerMessage(EventId = QueueEvents.Queue + 6, Level = LogLevel.Debug,
+        Message = "Disposing queue")]
+    public static partial void QueueDispose(this ILogger logger);
 
-    private static readonly Action<ILogger, Exception?> QueueStartingDefinition =
-        LoggerMessage.Define(LogLevel.Debug, QueueEvents.Receiver, "Starting LightningQueues");
-    public static void QueueStarting(this ILogger logger) =>
-        QueueStartingDefinition(logger, null);
+    [LoggerMessage(EventId = QueueEvents.Queue + 7, Level = LogLevel.Error,
+        Message = "Error disposing queue")]
+    public static partial void QueueDisposeError(this ILogger logger, Exception ex);
 
-    private static readonly Action<ILogger, MessageId, string, Exception?> QueueMoveMessageDefinition =
-        LoggerMessage.Define<MessageId, string>(LogLevel.Debug, QueueEvents.Receiver, "Moving message {MessageIdentifier} to {QueueName}");
-    public static void QueueMoveMessage(this ILogger logger, MessageId messageId, string queueName) =>
-        QueueMoveMessageDefinition(logger, messageId, queueName, null);
+    [LoggerMessage(EventId = QueueEvents.Queue + 8, Level = LogLevel.Debug,
+        Message = "Start receiving for {Queue}")]
+    public static partial void QueueStartReceiving(this ILogger logger, string queue);
 
-    private static readonly Action<ILogger, Exception?> QueueOutgoingErrorDefinition =
-        LoggerMessage.Define(LogLevel.Error, QueueEvents.Receiver, "Error sending queue outgoing messages");
-    public static void QueueOutgoingError(this ILogger logger, Exception ex) =>
-        QueueOutgoingErrorDefinition(logger, ex);
+    [LoggerMessage(EventId = QueueEvents.Queue + 9, Level = LogLevel.Error,
+        Message = "Error starting queue")]
+    public static partial void QueueStartError(this ILogger logger, Exception ex);
 
-    private static readonly Action<ILogger, Exception?> QueueTasksTimeoutDefinition =
-        LoggerMessage.Define(LogLevel.Warning, QueueEvents.Receiver, "Tasks did not complete within timeout during disposal");
-    public static void QueueTasksTimeout(this ILogger logger) =>
-        QueueTasksTimeoutDefinition(logger, null);
+    [LoggerMessage(EventId = QueueEvents.Queue + 10, Level = LogLevel.Debug,
+        Message = "Starting LightningQueues")]
+    public static partial void QueueStarting(this ILogger logger);
 
-    private static readonly Action<ILogger, Exception?> QueueTasksDisposeExceptionDefinition =
-        LoggerMessage.Define(LogLevel.Debug, QueueEvents.Receiver, "Exception waiting for tasks to complete during disposal");
-    public static void QueueTasksDisposeException(this ILogger logger, Exception ex) =>
-        QueueTasksDisposeExceptionDefinition(logger, ex);
-    //End Queue
-    
-    //SendingErrorPolicy
-    private static readonly Action<ILogger, int, int, Exception?> PolicyShouldRetryAttemptsDefinition =
-        LoggerMessage.Define<int, int>(LogLevel.Debug, QueueEvents.Queue, "Failed to send should retry with on: {AttemptCount}, out of {TotalAttempts}");
-    public static void PolicyShouldRetryAttempts(this ILogger logger, int attempts, int totalAttempts) =>
-        PolicyShouldRetryAttemptsDefinition(logger, attempts, totalAttempts, null);
+    [LoggerMessage(EventId = QueueEvents.Queue + 11, Level = LogLevel.Debug,
+        Message = "Moving message {MessageIdentifier} to {QueueName}")]
+    public static partial void QueueMoveMessage(this ILogger logger, MessageId messageIdentifier, string queueName);
 
-    private static readonly Action<ILogger, DateTime?, DateTime, Exception?> PolicyShouldRetryTimingDefinition =
-        LoggerMessage.Define<DateTime?, DateTime>(LogLevel.Debug, QueueEvents.Queue, "Failed to send should retry with: {DeliverBy}, due to {CurrentTime}");
-    public static void PolicyShouldRetryTiming(this ILogger logger, DateTime? deliverBy, DateTime currentTime) =>
-        PolicyShouldRetryTimingDefinition(logger, deliverBy, currentTime, null);
+    [LoggerMessage(EventId = QueueEvents.Queue + 12, Level = LogLevel.Error,
+        Message = "Error sending queue outgoing messages")]
+    public static partial void QueueOutgoingError(this ILogger logger, Exception ex);
 
-    private static readonly Action<ILogger, Exception?> PolicyIncrementFailureErrorDefinition =
-        LoggerMessage.Define(LogLevel.Error, QueueEvents.Queue, "Failed to increment send failure");
-    public static void PolicyIncrementFailureError(this ILogger logger, Exception ex) =>
-        PolicyIncrementFailureErrorDefinition(logger, ex);
-    //End SendingErrorPolicy
+    [LoggerMessage(EventId = QueueEvents.Queue + 13, Level = LogLevel.Warning,
+        Message = "Tasks did not complete within timeout during disposal")]
+    public static partial void QueueTasksTimeout(this ILogger logger);
 
-    //Protocol
-    private static readonly Action<ILogger, Exception?> ProtocolReadErrorDefinition =
-        LoggerMessage.Define(LogLevel.Error, QueueEvents.Protocol, "Failed to read from client, possible disconnected client or malformed request");
-    public static void ProtocolReadError(this ILogger logger) =>
-        ProtocolReadErrorDefinition(logger, null);
+    [LoggerMessage(EventId = QueueEvents.Queue + 14, Level = LogLevel.Debug,
+        Message = "Exception waiting for tasks to complete during disposal")]
+    public static partial void QueueTasksDisposeException(this ILogger logger, Exception ex);
 
-    private static readonly Action<ILogger, Exception?> ProtocolReadMessagesErrorDefinition =
-        LoggerMessage.Define(LogLevel.Error, QueueEvents.Protocol, "Failed to read messages");
-    public static void ProtocolReadMessagesError(this ILogger logger, Exception ex) =>
-        ProtocolReadMessagesErrorDefinition(logger, ex);
+    // SendingErrorPolicy
+    [LoggerMessage(EventId = QueueEvents.Queue + 15, Level = LogLevel.Debug,
+        Message = "Failed to send should retry with on: {AttemptCount}, out of {TotalAttempts}")]
+    public static partial void PolicyShouldRetryAttempts(this ILogger logger, int attemptCount, int totalAttempts);
 
-    private static readonly Action<ILogger, Exception?> ProtocolQueueNotFoundErrorDefinition =
-        LoggerMessage.Define(LogLevel.Error, QueueEvents.Protocol, "Failed to send queue not found");
-    public static void ProtocolQueueNotFoundError(this ILogger logger, Exception ex) =>
-        ProtocolQueueNotFoundErrorDefinition(logger, ex);
+    [LoggerMessage(EventId = QueueEvents.Queue + 16, Level = LogLevel.Debug,
+        Message = "Failed to send should retry with: {DeliverBy}, due to {CurrentTime}")]
+    public static partial void PolicyShouldRetryTiming(this ILogger logger, DateTime? deliverBy, DateTime currentTime);
 
-    private static readonly Action<ILogger, Exception?> ProtocolProcessingErrorDefinition =
-        LoggerMessage.Define(LogLevel.Error, QueueEvents.Protocol, "Failed to send processing error");
-    public static void ProtocolProcessingError(this ILogger logger, Exception ex) =>
-        ProtocolProcessingErrorDefinition(logger, ex);
+    [LoggerMessage(EventId = QueueEvents.Queue + 17, Level = LogLevel.Error,
+        Message = "Failed to increment send failure")]
+    public static partial void PolicyIncrementFailureError(this ILogger logger, Exception ex);
 
-    private static readonly Action<ILogger, Exception?> ProtocolStreamErrorDefinition =
-        LoggerMessage.Define(LogLevel.Error, QueueEvents.Protocol, "Error reading from stream");
-    public static void ProtocolStreamError(this ILogger logger, Exception ex) =>
-        ProtocolStreamErrorDefinition(logger, ex);
-    //End Protocol
+    // Protocol
+    [LoggerMessage(EventId = QueueEvents.Protocol, Level = LogLevel.Error,
+        Message = "Failed to read from client, possible disconnected client or malformed request")]
+    public static partial void ProtocolReadError(this ILogger logger);
+
+    [LoggerMessage(EventId = QueueEvents.Protocol + 1, Level = LogLevel.Error,
+        Message = "Failed to read messages")]
+    public static partial void ProtocolReadMessagesError(this ILogger logger, Exception ex);
+
+    [LoggerMessage(EventId = QueueEvents.Protocol + 2, Level = LogLevel.Error,
+        Message = "Failed to send queue not found")]
+    public static partial void ProtocolQueueNotFoundError(this ILogger logger, Exception ex);
+
+    [LoggerMessage(EventId = QueueEvents.Protocol + 3, Level = LogLevel.Error,
+        Message = "Failed to send processing error")]
+    public static partial void ProtocolProcessingError(this ILogger logger, Exception ex);
+
+    [LoggerMessage(EventId = QueueEvents.Protocol + 4, Level = LogLevel.Error,
+        Message = "Error reading from stream")]
+    public static partial void ProtocolStreamError(this ILogger logger, Exception ex);
 }

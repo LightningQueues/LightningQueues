@@ -5,57 +5,40 @@ using Microsoft.Extensions.Logging;
 
 namespace LightningQueues.Logging;
 
-public class RecordingLogger : ILogger
+public class RecordingLogger(TextWriter? console = null, LogLevel logLevel = LogLevel.Debug) : ILogger
 {
-    private readonly LogLevel _level;
-    private readonly TextWriter? _console;
-    private readonly IList<string> _debug = new List<string>();
-    private readonly IList<string> _error = new List<string>();
-    private readonly IList<string> _info = new List<string>();
-
-    public RecordingLogger(TextWriter? console = null, LogLevel logLevel = LogLevel.Debug)
-    {
-        _console = console;
-        _level = logLevel;
-    }
+    private readonly List<string> _debug = [];
+    private readonly List<string> _error = [];
+    private readonly List<string> _info = [];
 
     public IEnumerable<string> DebugMessages => _debug;
     public IEnumerable<string> InfoMessages => _info;
-
     public IEnumerable<string> ErrorMessages => _error;
 
-    public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+    public void Log<TState>(LogLevel level, EventId eventId, TState state, Exception? exception,
         Func<TState, Exception?, string> formatter)
     {
-        var list = logLevel switch
+        var list = level switch
         {
-            LogLevel.Trace => _debug,
-            LogLevel.Debug => _debug,
+            LogLevel.Trace or LogLevel.Debug => _debug,
             LogLevel.Information => _info,
-            LogLevel.Warning => _error,
-            LogLevel.Error => _error,
-            LogLevel.Critical => _error,
+            LogLevel.Warning or LogLevel.Error or LogLevel.Critical => _error,
             _ => null // LogLevel.None - ignore
         };
-        if (list == null)
+        if (list is null)
             return;
         var message = formatter(state, exception);
         list.Add(message);
-        _console?.WriteLine(message + exception);
+        console?.WriteLine(message + exception);
     }
 
-    public bool IsEnabled(LogLevel logLevel) => logLevel switch
+    public bool IsEnabled(LogLevel level) => level switch
     {
-        LogLevel.Debug when _level == LogLevel.Debug => true,
-        LogLevel.Information when _level is LogLevel.Debug or LogLevel.Information => true,
-        LogLevel.Error when _level is LogLevel.Debug 
-            or LogLevel.Information 
-            or LogLevel.Error => true,
+        LogLevel.Debug when logLevel == LogLevel.Debug => true,
+        LogLevel.Information when logLevel is LogLevel.Debug or LogLevel.Information => true,
+        LogLevel.Error when logLevel is LogLevel.Debug or LogLevel.Information or LogLevel.Error => true,
         _ => false
     };
 
-    public IDisposable? BeginScope<TState>(TState state) where TState : notnull
-    {
-        return null;
-    }
+    public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
 }

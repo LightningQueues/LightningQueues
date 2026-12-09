@@ -25,8 +25,7 @@ internal sealed class PooledBufferWriter : IBufferWriter<byte>, IDisposable
 
     public void Advance(int count)
     {
-        if (count < 0)
-            throw new ArgumentOutOfRangeException(nameof(count));
+        ArgumentOutOfRangeException.ThrowIfNegative(count);
         if (_written + count > _buffer!.Length)
             throw new InvalidOperationException("Cannot advance past the end of the buffer");
         _written += count;
@@ -58,13 +57,12 @@ internal sealed class PooledBufferWriter : IBufferWriter<byte>, IDisposable
 
     private void EnsureCapacity(int sizeHint)
     {
-        if (_buffer == null)
-            throw new ObjectDisposedException(nameof(PooledBufferWriter));
+        ObjectDisposedException.ThrowIf(_buffer is null, this);
 
-        int required = _written + Math.Max(sizeHint, 1);
+        var required = _written + Math.Max(sizeHint, 1);
         if (required > _buffer.Length)
         {
-            int newSize = Math.Max(_buffer.Length * 2, required);
+            var newSize = Math.Max(_buffer.Length * 2, required);
             var newBuffer = ArrayPool<byte>.Shared.Rent(newSize);
             _buffer.AsSpan(0, _written).CopyTo(newBuffer);
             ArrayPool<byte>.Shared.Return(_buffer);

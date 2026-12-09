@@ -33,7 +33,7 @@ public class LmdbMessageStore : IMessageStore
         _serializer = serializer;
         _keyComparer = options?.KeyComparer;
         _useAppendData = options?.UseAppendData ?? false;
-        _cachedDatabases = new ConcurrentDictionary<string, LightningDatabase>();
+        _cachedDatabases = new ConcurrentDictionary<string, LightningDatabase>(StringComparer.Ordinal);
         if(!_environment.IsOpened)
         {
             var flags = options?.EnvironmentFlags ??
@@ -69,8 +69,7 @@ public class LmdbMessageStore : IMessageStore
     
     private void CheckDisposed()
     {
-        if (_disposed)
-            throw new ObjectDisposedException(nameof(LmdbMessageStore), "Cannot perform operation on a disposed message store");
+        ObjectDisposedException.ThrowIf(_disposed, this);
     }
 
     public void StoreIncoming(LmdbTransaction transaction, params IEnumerable<Message> messages)
@@ -82,14 +81,23 @@ public class LmdbMessageStore : IMessageStore
 
     private void StoreIncoming(LightningTransaction tx, params IEnumerable<Message> messages)
     {
-        foreach (var messagesByQueue in messages.GroupBy(x => x.QueueString))
+        ReadOnlyMemory<char> lastQueue = default;
+        LightningDatabase? lastDb = null;
+
+        foreach (var message in messages)
         {
-            var queueName = messagesByQueue.Key!;
-            var db = GetCachedDatabase(queueName);
-            foreach (var message in messagesByQueue)
+            LightningDatabase db;
+            if (lastDb is not null && message.Queue.Span.SequenceEqual(lastQueue.Span))
             {
-                StoreIncomingMessage(tx, db, message);
+                db = lastDb;
             }
+            else
+            {
+                db = GetCachedDatabase(message.Queue.Span);
+                lastQueue = message.Queue;
+                lastDb = db;
+            }
+            StoreIncomingMessage(tx, db, message);
         }
     }
 
@@ -133,12 +141,9 @@ public class LmdbMessageStore : IMessageStore
 
     private void StoreRawIncoming(LightningTransaction tx, ReadOnlySpan<RawMessageInfo> messages)
     {
-        // Group by queue - use a simple approach since we can't use LINQ on Span
-        // For typical small batches this is efficient
         foreach (var msg in messages)
         {
-            var queueName = WireFormatSplitter.GetQueueName(in msg);
-            var db = GetCachedDatabase(queueName);
+            var db = GetCachedDatabaseFromUtf8(msg.QueueNameBytes.Span);
             ThrowIfError(tx.Put(db, msg.MessageId.Span, msg.FullMessage.Span));
         }
     }
@@ -181,9 +186,8 @@ public class LmdbMessageStore : IMessageStore
 
             if (allSameQueue)
             {
-                // All messages go to same queue - single database lookup
-                var queueName = Encoding.UTF8.GetString(firstQueueBytes);
-                var db = GetCachedDatabase(queueName);
+                // All messages go to same queue - single zero-alloc database lookup
+                var db = GetCachedDatabaseFromUtf8(firstQueueBytes);
                 for (var i = 0; i < count; i++)
                 {
                     ThrowIfError(tx.Put(db, messages[i].MessageId.Span, messages[i].FullMessage.Span, putOptions));
@@ -196,8 +200,7 @@ public class LmdbMessageStore : IMessageStore
                 for (var i = 0; i < count; i++)
                 {
                     var msg = messages[i];
-                    var queueName = Encoding.UTF8.GetString(msg.QueueNameBytes.Span);
-                    var db = GetCachedDatabase(queueName);
+                    var db = GetCachedDatabaseFromUtf8(msg.QueueNameBytes.Span);
                     ThrowIfError(tx.Put(db, msg.MessageId.Span, msg.FullMessage.Span, putOptions));
                 }
             }
@@ -298,9 +301,23 @@ public class LmdbMessageStore : IMessageStore
         try
         {
             using var tx = _environment.BeginTransaction();
-            foreach (var grouping in messages.GroupBy(x => x.QueueString))
+            ReadOnlyMemory<char> lastQueue = default;
+            LightningDatabase? lastDb = null;
+
+            foreach (var message in messages)
             {
-                RemoveMessagesFromStorage(tx, grouping.Key!, grouping);
+                LightningDatabase db;
+                if (lastDb is not null && message.Queue.Span.SequenceEqual(lastQueue.Span))
+                {
+                    db = lastDb;
+                }
+                else
+                {
+                    db = GetCachedDatabase(message.Queue.Span);
+                    lastQueue = message.Queue;
+                    lastDb = db;
+                }
+                RemoveMessageFromStorage(tx, db, message);
             }
             ThrowIfError(tx.Commit());
         }
@@ -316,6 +333,28 @@ public class LmdbMessageStore : IMessageStore
             return cachedDb;
         
         throw new QueueDoesNotExistException(queueName);
+    }
+
+    private LightningDatabase GetCachedDatabase(ReadOnlySpan<char> queueName)
+    {
+        var lookup = _cachedDatabases.GetAlternateLookup<ReadOnlySpan<char>>();
+        if (lookup.TryGetValue(queueName, out var cachedDb))
+            return cachedDb;
+
+        throw new QueueDoesNotExistException(queueName.ToString());
+    }
+
+    private LightningDatabase GetCachedDatabaseFromUtf8(ReadOnlySpan<byte> queueNameUtf8)
+    {
+        var maxChars = Encoding.UTF8.GetMaxCharCount(queueNameUtf8.Length);
+        if (maxChars <= 256)
+        {
+            Span<char> charBuffer = stackalloc char[maxChars];
+            var charCount = Encoding.UTF8.GetChars(queueNameUtf8, charBuffer);
+            return GetCachedDatabase(charBuffer[..charCount]);
+        }
+
+        return GetCachedDatabase(Encoding.UTF8.GetString(queueNameUtf8));
     }
 
     public LmdbTransaction BeginTransaction()
@@ -454,7 +493,7 @@ public class LmdbMessageStore : IMessageStore
     private List<string> GetAllQueuesImpl()
     {
         // Pre-allocate with a reasonable size to avoid resizing
-        var list = new List<string>(10);
+        List<string> list = [with(10)];
         
         _lock.EnterReadLock();
         try
@@ -463,10 +502,10 @@ public class LmdbMessageStore : IMessageStore
             using var db = tx.OpenDatabase();
             using var cursor = tx.CreateCursor(db);
             
-            // LightningDB specific handling
+            // LMDB 1.0 stores named database keys NUL-terminated; trim trailing NUL bytes
             foreach (var (key, _) in cursor.AsEnumerable())
             {
-                var keyBytes = key.AsSpan();
+                var keyBytes = key.AsSpan().TrimEnd((byte)0);
                 var queueName = Encoding.UTF8.GetString(keyBytes);
                 list.Add(queueName);
             }
@@ -483,40 +522,31 @@ public class LmdbMessageStore : IMessageStore
         RemoveMessagesFromStorage(tx, OutgoingQueue, messages);
     }
 
-    // Streaming enumeration that yields messages one at a time for better memory efficiency
-    private class MessageEnumerable : IEnumerable<Message>
+    private delegate T ValueDecoder<out T>(ReadOnlySpan<byte> valueSpan);
+
+    // Streaming enumeration that yields decoded values one at a time for better memory efficiency
+    private sealed class LmdbCursorEnumerable<T>(LmdbMessageStore store, string queueName, ValueDecoder<T> decoder) : IEnumerable<T>
     {
-        private readonly LmdbMessageStore _store;
-        private readonly string _queueName;
-
-        public MessageEnumerable(LmdbMessageStore store, string queueName)
-        {
-            _store = store;
-            _queueName = queueName;
-        }
-
-        public IEnumerator<Message> GetEnumerator()
-        {
-            return new MessageEnumerator(_store, _queueName);
-        }
-
+        public IEnumerator<T> GetEnumerator() => new LmdbCursorEnumerator<T>(store, queueName, decoder);
         System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
     }
 
-    private class MessageEnumerator : IEnumerator<Message>
+    private sealed class LmdbCursorEnumerator<T> : IEnumerator<T>
     {
         private readonly LmdbMessageStore _store;
         private readonly string _queueName;
+        private readonly ValueDecoder<T> _decoder;
         private LightningTransaction? _transaction;
         private LightningDatabase? _database;
         private LightningCursor? _cursor;
-        private IEnumerator<(LightningDB.MDBValue key, LightningDB.MDBValue value)>? _cursorEnumerator;
+        private IEnumerator<(MDBValue key, MDBValue value)>? _cursorEnumerator;
         private bool _disposed;
 
-        public MessageEnumerator(LmdbMessageStore store, string queueName)
+        public LmdbCursorEnumerator(LmdbMessageStore store, string queueName, ValueDecoder<T> decoder)
         {
             _store = store;
             _queueName = queueName;
+            _decoder = decoder;
             Initialize();
         }
 
@@ -527,7 +557,7 @@ public class LmdbMessageStore : IMessageStore
             {
                 _transaction = _store._environment.BeginTransaction(TransactionBeginFlags.ReadOnly);
                 _database = _store.GetCachedDatabase(_queueName);
-                _cursor = _transaction.CreateCursor(_database!);
+                _cursor = _transaction.CreateCursor(_database);
                 _cursorEnumerator = _cursor.AsEnumerable().GetEnumerator();
             }
             catch
@@ -537,13 +567,13 @@ public class LmdbMessageStore : IMessageStore
             }
         }
 
-        public Message Current { get; private set; }
+        public T Current { get; private set; } = default!;
 
-        object System.Collections.IEnumerator.Current => Current;
+        object? System.Collections.IEnumerator.Current => Current;
 
         public bool MoveNext()
         {
-            if (_disposed || _cursorEnumerator == null)
+            if (_disposed || _cursorEnumerator is null)
                 return false;
 
             try
@@ -551,14 +581,12 @@ public class LmdbMessageStore : IMessageStore
                 if (_cursorEnumerator.MoveNext())
                 {
                     var (_, value) = _cursorEnumerator.Current;
-                    var valueSpan = value.AsSpan();
-                    Current = _store._serializer.ToMessage(valueSpan);
+                    Current = _decoder(value.AsSpan());
                     return true;
                 }
             }
             catch
             {
-                // If there's an error, we should stop enumeration
                 return false;
             }
 
@@ -599,134 +627,29 @@ public class LmdbMessageStore : IMessageStore
         }
     }
 
-    private class RawOutgoingMessageEnumerable : IEnumerable<RawOutgoingMessage>
+    private static RawOutgoingMessage DecodeRawOutgoing(ReadOnlySpan<byte> valueSpan)
     {
-        private readonly LmdbMessageStore _store;
-        private readonly string _queueName;
-
-        public RawOutgoingMessageEnumerable(LmdbMessageStore store, string queueName)
-        {
-            _store = store;
-            _queueName = queueName;
-        }
-
-        public IEnumerator<RawOutgoingMessage> GetEnumerator() => new RawOutgoingMessageEnumerator(_store, _queueName);
-        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
-    }
-
-    private class RawOutgoingMessageEnumerator : IEnumerator<RawOutgoingMessage>
-    {
-        private readonly LmdbMessageStore _store;
-        private readonly string _queueName;
-        private LightningTransaction? _transaction;
-        private LightningDatabase? _database;
-        private LightningCursor? _cursor;
-        private IEnumerator<(LightningDB.MDBValue key, LightningDB.MDBValue value)>? _cursorEnumerator;
-        private bool _disposed;
-
-        public RawOutgoingMessageEnumerator(LmdbMessageStore store, string queueName)
-        {
-            _store = store;
-            _queueName = queueName;
-            Initialize();
-        }
-
-        private void Initialize()
-        {
-            _store._lock.EnterReadLock();
-            try
-            {
-                _transaction = _store._environment.BeginTransaction(TransactionBeginFlags.ReadOnly);
-                _database = _store.GetCachedDatabase(_queueName);
-                _cursor = _transaction.CreateCursor(_database!);
-                _cursorEnumerator = _cursor.AsEnumerable().GetEnumerator();
-            }
-            catch
-            {
-                Cleanup();
-                throw;
-            }
-        }
-
-        public RawOutgoingMessage Current { get; private set; }
-
-        object System.Collections.IEnumerator.Current => Current;
-
-        public bool MoveNext()
-        {
-            if (_disposed || _cursorEnumerator == null)
-                return false;
-
-            try
-            {
-                if (_cursorEnumerator.MoveNext())
-                {
-                    var (_, value) = _cursorEnumerator.Current;
-                    // Copy bytes to array since MDBValue is only valid during enumeration step
-                    var valueArray = value.AsSpan().ToArray();
-                    Current = WireFormatReader.ReadOutgoingMessage(valueArray, 0, valueArray.Length);
-                    return true;
-                }
-            }
-            catch
-            {
-                // If there's an error, we should stop enumeration
-                return false;
-            }
-
-            return false;
-        }
-
-        public void Reset()
-        {
-            Cleanup();
-            Initialize();
-        }
-
-        private void Cleanup()
-        {
-            try
-            {
-                _cursorEnumerator?.Dispose();
-                _cursor?.Dispose();
-                _transaction?.Dispose();
-            }
-            finally
-            {
-                _store._lock.ExitReadLock();
-                _cursorEnumerator = null;
-                _cursor = null;
-                _database = null;
-                _transaction = null;
-            }
-        }
-
-        public void Dispose()
-        {
-            if (!_disposed)
-            {
-                Cleanup();
-                _disposed = true;
-            }
-        }
+        // Copy bytes to array since MDBValue is only valid during enumeration step
+        var valueArray = valueSpan.ToArray();
+        return WireFormatReader.ReadOutgoingMessage(valueArray, 0, valueArray.Length);
     }
 
     public IEnumerable<Message> PersistedIncoming(string queueName)
     {
         CheckDisposed();
-        return new MessageEnumerable(this, queueName);
+        return new LmdbCursorEnumerable<Message>(this, queueName, _serializer.ToMessage);
     }
 
     public IEnumerable<Message> PersistedOutgoing()
     {
         CheckDisposed();
-        return new MessageEnumerable(this, OutgoingQueue);
+        return new LmdbCursorEnumerable<Message>(this, OutgoingQueue, _serializer.ToMessage);
     }
 
     public IEnumerable<RawOutgoingMessage> PersistedOutgoingRaw()
     {
         CheckDisposed();
-        return new RawOutgoingMessageEnumerable(this, OutgoingQueue);
+        return new LmdbCursorEnumerable<RawOutgoingMessage>(this, OutgoingQueue, DecodeRawOutgoing);
     }
 
     public void MoveToQueue(LmdbTransaction transaction, string queueName, Message message)
@@ -745,7 +668,7 @@ public class LmdbMessageStore : IMessageStore
 
     private void SuccessfullyReceived(LightningTransaction tx, Message message)
     {
-        var db = GetCachedDatabase(message.QueueString!);
+        var db = GetCachedDatabase(message.Queue.Span);
         RemoveMessageFromStorage(tx, db, message);
     }
 
@@ -889,22 +812,11 @@ public class LmdbMessageStore : IMessageStore
         {
             Span<byte> id = stackalloc byte[16];
             message.Id.MessageIdentifier.TryWriteBytes(id);
-            var original = GetCachedDatabase(message.QueueString!);
+            var original = GetCachedDatabase(message.Queue.Span);
             var newDb = GetCachedDatabase(queueName);
             ThrowIfError(tx.Delete(original, id));
             
-            // Create updated message with new queue name for storage
-            var updatedMessage = new Message(
-                message.Id,
-                message.Data,
-                queueName.AsMemory(),
-                message.SentAt,
-                message.SubQueue,
-                message.DestinationUri,
-                message.DeliverBy,
-                message.MaxAttempts,
-                message.Headers
-            );
+            var updatedMessage = message.WithQueue(queueName.AsMemory());
             ThrowIfError(tx.Put(newDb, id, _serializer.AsSpan(updatedMessage)));
         }
         catch (LightningException ex)

@@ -19,10 +19,6 @@ namespace LightningQueues.Net.Protocol.V1;
 public class SendingProtocol(IMessageStore store, IStreamSecurity security, IMessageSerializer serializer, ILogger logger)
     : ProtocolBase(logger), ISendingProtocol
 {
-    private readonly IMessageStore _store = store;
-    private readonly IStreamSecurity _security = security;
-    private readonly IMessageSerializer _serializer = serializer;
-
     public async ValueTask SendAsync(Uri destination, Stream stream, List<Message> batch, CancellationToken token)
     {
         using var doneCancellation = new CancellationTokenSource();
@@ -39,9 +35,9 @@ public class SendingProtocol(IMessageStore store, IStreamSecurity security, IMes
 
     private async ValueTask SendAsyncImpl(Uri destination, Stream stream, List<Message> messages, CancellationToken token)
     {
-        stream = await _security.Apply(destination, stream).ConfigureAwait(false);
+        stream = await security.Apply(destination, stream).ConfigureAwait(false);
         
-        var memory = _serializer.ToMemory(messages);
+        var memory = serializer.ToMemory(messages);
 
         var lengthBuffer = ArrayPool<byte>.Shared.Rent(sizeof(int));
         try
@@ -63,7 +59,7 @@ public class SendingProtocol(IMessageStore store, IStreamSecurity security, IMes
         var acknowledgeTask = WriteAcknowledgement(stream, token);
         await Task.WhenAny(acknowledgeTask.AsTask(), receiveTask.AsTask()).ConfigureAwait(false);
         Logger.SenderSuccessfullyWroteAcknowledgement();
-        _store.SuccessfullySent(messages);
+        store.SuccessfullySent(messages);
         Logger.SenderStorageSuccessfullySent();
     }
 
@@ -108,39 +104,28 @@ public class SendingProtocol(IMessageStore store, IStreamSecurity security, IMes
 
     private async ValueTask SendRawAsyncImpl(Uri destination, Stream stream, List<RawOutgoingMessage> rawMessages, CancellationToken token)
     {
-        stream = await _security.Apply(destination, stream).ConfigureAwait(false);
+        stream = await security.Apply(destination, stream).ConfigureAwait(false);
 
         // Calculate total payload size: 4-byte count + sum of all message sizes
-        var totalSize = 4; // Message count prefix
+        var totalSize = sizeof(int);
         foreach (var msg in rawMessages)
         {
             totalSize += msg.FullMessage.Length;
         }
 
-        // Write length prefix
-        var lengthBuffer = ArrayPool<byte>.Shared.Rent(sizeof(int));
-        try
-        {
-            BinaryPrimitives.WriteInt32LittleEndian(lengthBuffer, totalSize);
-            await stream.WriteAsync(lengthBuffer.AsMemory(0, sizeof(int)), token).ConfigureAwait(false);
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(lengthBuffer);
-        }
-
         Logger.SenderWritingMessageBatch();
 
-        // Write message count
-        var countBuffer = ArrayPool<byte>.Shared.Rent(sizeof(int));
+        // Write length prefix and message count in a single buffer/write
+        var headerBuffer = ArrayPool<byte>.Shared.Rent(sizeof(int) * 2);
         try
         {
-            BinaryPrimitives.WriteInt32LittleEndian(countBuffer, rawMessages.Count);
-            await stream.WriteAsync(countBuffer.AsMemory(0, sizeof(int)), token).ConfigureAwait(false);
+            BinaryPrimitives.WriteInt32LittleEndian(headerBuffer, totalSize);
+            BinaryPrimitives.WriteInt32LittleEndian(headerBuffer.AsSpan(sizeof(int)), rawMessages.Count);
+            await stream.WriteAsync(headerBuffer.AsMemory(0, sizeof(int) * 2), token).ConfigureAwait(false);
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(countBuffer);
+            ArrayPool<byte>.Shared.Return(headerBuffer);
         }
 
         // Write each message's raw bytes directly (no re-serialization)
@@ -162,7 +147,7 @@ public class SendingProtocol(IMessageStore store, IStreamSecurity security, IMes
         Logger.SenderSuccessfullyWroteAcknowledgement();
 
         // Delete from storage using raw MessageIds
-        _store.SuccessfullySentByIds(rawMessages.Select(m => m.MessageId));
+        store.SuccessfullySentByIds(rawMessages.Select(m => m.MessageId));
         Logger.SenderStorageSuccessfullySent();
     }
 }

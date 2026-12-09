@@ -258,18 +258,18 @@ public class Queue : IDisposable, IAsyncDisposable
     /// <summary>
     /// Sends multiple messages to their respective destinations.
     /// </summary>
-    /// <param name="messages">An array of messages to send.</param>
+    /// <param name="messages">The messages to send.</param>
     /// <remarks>
     /// Each message must have its Destination property set to specify where it should be sent.
     /// The messages are persisted in the outgoing message store before sending to ensure
     /// delivery even if the application crashes or is restarted.
     /// </remarks>
-    public void Send(params Message[] messages)
+    public void Send(params ReadOnlySpan<Message> messages)
     {
         _logger.QueueSendBatch(messages.Length);
         try
         {
-            Store.StoreOutgoing(messages.AsSpan());
+            Store.StoreOutgoing(messages);
         }
         catch (Exception ex)
         {

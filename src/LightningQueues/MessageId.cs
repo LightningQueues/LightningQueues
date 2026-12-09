@@ -1,5 +1,5 @@
 using System;
-using System.Runtime.InteropServices;
+using System.Buffers.Binary;
 using System.Threading;
 
 namespace LightningQueues;
@@ -99,7 +99,7 @@ public record MessageId
                 // New millisecond - try to reset counter
                 if (Interlocked.CompareExchange(ref _lastTimestamp, timestamp, lastTs) == lastTs)
                 {
-                    counter = Interlocked.Exchange(ref _counter, 1);
+                    Interlocked.Exchange(ref _counter, 0);
                     counter = 0; // We got the first slot
                     break;
                 }
@@ -119,19 +119,10 @@ public record MessageId
             }
         }
 
-        // Write days at bytes 0-1 in big-endian (most significant byte first)
-        guidArray[0] = (byte)(days >> 8);
-        guidArray[1] = (byte)days;
-
-        // Write milliseconds at bytes 2-5 in big-endian
-        guidArray[2] = (byte)(msecs >> 24);
-        guidArray[3] = (byte)(msecs >> 16);
-        guidArray[4] = (byte)(msecs >> 8);
-        guidArray[5] = (byte)msecs;
-
-        // Write counter at bytes 6-7 in big-endian for strict ordering
-        guidArray[6] = (byte)(counter >> 8);
-        guidArray[7] = (byte)counter;
+        // Write days (0-1), milliseconds (2-5), and counter (6-7) in big-endian for lexicographic ordering
+        BinaryPrimitives.WriteUInt16BigEndian(guidArray, days);
+        BinaryPrimitives.WriteUInt32BigEndian(guidArray[2..], msecs);
+        BinaryPrimitives.WriteUInt16BigEndian(guidArray[6..], (ushort)counter);
 
         // Bytes 8-15 retain random values from Guid.NewGuid() for uniqueness
 

@@ -1,11 +1,9 @@
-using Microsoft.Extensions.Logging;
-
 namespace LightningQueues;
 
 internal static class QueueEvents
 {
-    internal static EventId Sender = new(1000, "Sender");
-    internal static EventId Receiver = new(1001, "Receiver");
-    internal static EventId Protocol = new(1002, "Protocol");
-    internal static EventId Queue = new(1003, "Queue");
+    internal const int Sender = 1000;
+    internal const int Receiver = 1100;
+    internal const int Queue = 1200;
+    internal const int Protocol = 1300;
 }
