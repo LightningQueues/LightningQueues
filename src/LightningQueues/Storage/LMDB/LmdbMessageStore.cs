@@ -45,7 +45,7 @@ public class LmdbMessageStore : IMessageStore
     private long _writeGeneration;
     private long _outgoingWriteGeneration;
     private volatile bool _hasBatchRecords;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     internal long CaptureWriteGeneration() => Volatile.Read(ref _writeGeneration);
     internal long CaptureOutgoingWriteGeneration() => Volatile.Read(ref _outgoingWriteGeneration);
@@ -241,12 +241,20 @@ public class LmdbMessageStore : IMessageStore
 
         public void Complete()
         {
-            Event.Set();
             var tcs = AsyncCompletion;
             var onCommitted = OnCommitted;
+            var err = Error ?? AsyncError;
+            try
+            {
+                Event.Set();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Defensive guard during shutdown teardown
+            }
+
             if (tcs is not null)
             {
-                var err = Error ?? AsyncError;
                 if (err is not null)
                 {
                     tcs.TrySetException(err);
@@ -325,6 +333,13 @@ public class LmdbMessageStore : IMessageStore
 
         lock (_writeQueueLock)
         {
+            if (_disposed)
+            {
+                if (rentedToReturn is not null)
+                    System.Buffers.ArrayPool<Message>.Shared.Return(rentedToReturn, clearArray: true);
+                throw new ObjectDisposedException(nameof(LmdbMessageStore));
+            }
+
             _pendingWriteOps.Add(op);
             Volatile.Write(ref _pendingWriteCount, _pendingWriteOps.Count);
             batchHandle = _currentWriteBatch;
@@ -400,6 +415,16 @@ public class LmdbMessageStore : IMessageStore
             List<ReadOnlyMemory<byte>> memBatchesToCommit;
             lock (_writeQueueLock)
             {
+                if (_disposed)
+                {
+                    _pendingWriteOps.Clear();
+                    _pendingFrames.Clear();
+                    _pendingMemoryBatches.Clear();
+                    Volatile.Write(ref _pendingWriteCount, 0);
+                    _writeBatchScheduled = false;
+                    throw new ObjectDisposedException(nameof(LmdbMessageStore));
+                }
+
                 opsToCommit = _pendingWriteOps;
                 _pendingWriteOps = _sparePendingWriteOps;
                 _pendingWriteOps.Clear();
@@ -493,6 +518,8 @@ public class LmdbMessageStore : IMessageStore
 
         lock (_writeQueueLock)
         {
+            CheckDisposed();
+
             if (!frames.IsEmpty)
             {
                 op.Offset = _pendingFrames.Count;
@@ -4325,12 +4352,23 @@ public class LmdbMessageStore : IMessageStore
                         pooledSession.Dispose();
                     }
 
+                    bool disposeCurrentBatchEvent;
+                    lock (_writeQueueLock)
+                    {
+                        _disposed = true;
+                        disposeCurrentBatchEvent = !_writeBatchScheduled;
+                    }
+
                     while (_groupBatchPool.TryDequeue(out var pooledGroupBatch))
                     {
                         Interlocked.Decrement(ref _groupBatchPoolCount);
                         pooledGroupBatch.Event.Dispose();
                     }
-                    _currentWriteBatch.Event.Dispose();
+
+                    if (disposeCurrentBatchEvent)
+                    {
+                        _currentWriteBatch.Event.Dispose();
+                    }
 
                     Array.Clear(_utf8DbiCache);
                     _cachedDatabases.Clear();

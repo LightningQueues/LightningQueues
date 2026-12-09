@@ -211,16 +211,27 @@ public class Queue : IDisposable, IAsyncDisposable
                     if (cachedQueueDbi == 0 && lmdbStore is not null)
                         lmdbStore.TryGetQueueDbi(queueName, out cachedQueueDbi);
 
-                    Buffer.BlockCopy(nextFirstKey, 0, prevFirstKey, 0, 16);
-                    Buffer.BlockCopy(nextLastKey, 0, prevLastKey, 0, 16);
-                    hasPrevBatch = true;
-
+                    var allDeleted = true;
                     for (var i = 0; i < readCount; i++)
                     {
                         if (effectiveToken.IsCancellationRequested)
                             yield break;
 
-                        yield return new MessageContext(in batchBuffer[i], this, cachedQueueDbi);
+                        var ctx = new MessageContext(in batchBuffer[i], this, cachedQueueDbi);
+                        yield return ctx;
+                        if (!ctx.WasDeleteCommitted)
+                            allDeleted = false;
+                    }
+
+                    if (allDeleted)
+                    {
+                        hasPrevBatch = false;
+                    }
+                    else
+                    {
+                        Buffer.BlockCopy(nextFirstKey, 0, prevFirstKey, 0, 16);
+                        Buffer.BlockCopy(nextLastKey, 0, prevLastKey, 0, 16);
+                        hasPrevBatch = true;
                     }
 
                     if (hasMore || readCount == receiveBatchSize)

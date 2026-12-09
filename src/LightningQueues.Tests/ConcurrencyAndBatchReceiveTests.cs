@@ -882,4 +882,98 @@ public class ConcurrencyAndBatchReceiveTests : TestBase
 
         store.PersistedOutgoing().Count().ShouldBe(8 * 5 * 20 + 40);
     }
+
+    public async Task dispose_during_concurrent_send_async_never_hangs_callers()
+    {
+        var serializer = new V2MessageSerializer();
+        for (var round = 0; round < 10; round++)
+        {
+            using var env = LightningEnvironment();
+            var store = new LmdbMessageStore(env, serializer);
+
+            using var startGate = new ManualResetEventSlim(false);
+            var tasks = new Task[64];
+            for (var i = 0; i < tasks.Length; i++)
+            {
+                var idx = i;
+                tasks[i] = Task.Run(async () =>
+                {
+                    startGate.Wait();
+                    var msg = Message.Create(
+                        data: BitConverter.GetBytes(idx),
+                        queue: "r",
+                        destinationUri: "lq.tcp://127.0.0.1:5050");
+                    try
+                    {
+                        await store.StoreOutgoingAsync(msg);
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        // Expected when Dispose wins the race
+                    }
+                });
+            }
+
+            var disposeTask = Task.Run(() =>
+            {
+                startGate.Wait();
+                Thread.Yield();
+                store.Dispose();
+            });
+
+            startGate.Set();
+
+            // Must complete promptly — never hang awaiting an orphaned TaskCompletionSource
+            await Task.WhenAll(tasks.Append(disposeTask)).WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    public async Task receive_resets_cursor_after_full_ack_so_same_key_redelivery_is_not_skipped()
+    {
+        using var receiver = NewQueue("redeliver_recv");
+        var lmdb = (LmdbMessageStore)receiver.Store;
+        var serializer = new V2MessageSerializer();
+
+        // Build a 2-message raw V2 frame keyed by K_A (m1.Id)
+        var m1 = Message.Create(data: BitConverter.GetBytes(1), queue: "redeliver_recv", destinationUri: "lq.tcp://127.0.0.1:5050");
+        var m2 = Message.Create(data: BitConverter.GetBytes(2), queue: "redeliver_recv", destinationUri: "lq.tcp://127.0.0.1:5050");
+        var m3 = Message.Create(data: BitConverter.GetBytes(3), queue: "redeliver_recv", destinationUri: "lq.tcp://127.0.0.1:5050");
+
+        static void StoreFrame(LmdbMessageStore store, V2MessageSerializer ser, params Message[] msgs)
+        {
+            var buf = new byte[4096];
+            var pos = 0;
+            foreach (var m in msgs)
+                pos += V2MessageSerializer.WriteMessage(buf.AsSpan(pos), in m);
+            var slice = new RawV2FrameSlice(buf, 0, pos, msgs.Length, allSameQueue: true);
+            store.StoreRawIncomingV2Frames([slice], ser);
+        }
+
+        StoreFrame(lmdb, serializer, m1, m2);
+
+        var received = new List<int>();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        await foreach (var ctx in receiver.Receive("redeliver_recv", pollIntervalInMilliseconds: 10, cancellationToken: cts.Token))
+        {
+            var val = BitConverter.ToInt32(ctx.Message.Data.Span);
+            received.Add(val);
+            ctx.QueueContext.SuccessfullyReceived();
+            ctx.QueueContext.CommitChanges();
+
+            if (received.Count == 2)
+            {
+                // Simulate crash redelivery: same head key K_A (m1) coalesced with new message m3 into one chunk!
+                StoreFrame(lmdb, serializer, m1, m3);
+                receiver.NotifyIncoming("redeliver_recv");
+            }
+            else if (received.Count == 4)
+            {
+                break;
+            }
+        }
+
+        received.ShouldBe([1, 2, 1, 3]);
+        receiver.Store.PersistedIncoming("redeliver_recv").Any().ShouldBeFalse();
+    }
 }

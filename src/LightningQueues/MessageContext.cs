@@ -17,7 +17,10 @@ public class MessageContext : IQueueContext
     private readonly Message _message;
     private readonly uint _queueDbi;
     private bool _successfullyReceived;
+    private bool _deleteCommitted;
     private List<QueueAction>? _queueActions;
+
+    internal bool WasDeleteCommitted => _deleteCommitted;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="MessageContext"/> class.
@@ -51,7 +54,10 @@ public class MessageContext : IQueueContext
     {
         _successfullyReceived = true;
         if (_queueActions is null && _queueDbi != 0 && _queue.Store is LmdbMessageStore lmdbStore)
+        {
+            _deleteCommitted = true;
             return lmdbStore.SuccessfullyReceivedByDbiAsync(_queueDbi, _message.Id.MessageIdentifier, cancellationToken);
+        }
 
         ((IQueueContext)this).CommitChanges();
         return ValueTask.CompletedTask;
@@ -69,10 +75,12 @@ public class MessageContext : IQueueContext
                     lmdbStore.SuccessfullyReceivedByDbi(_queueDbi, _message.Id.MessageIdentifier);
                 else
                     _queue.Store.SuccessfullyReceived(_message);
+                _deleteCommitted = true;
             }
             return;
         }
 
+        var moved = false;
         using var transaction = _queue.Store.BeginTransaction();
         if (_successfullyReceived)
         {
@@ -91,12 +99,15 @@ public class MessageContext : IQueueContext
                     break;
                 case MoveAction(var queueName):
                     _queue.Store.MoveToQueue(transaction, queueName, _message);
+                    moved = true;
                     break;
                 case ReceiveLaterTimeSpanAction or ReceiveLaterDateTimeOffsetAction:
                     break;
             }
         }
         transaction.Commit();
+        if (_successfullyReceived || moved)
+            _deleteCommitted = true;
 
         var sentAny = false;
         foreach (var action in actions)

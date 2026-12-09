@@ -100,12 +100,17 @@ public sealed class MessageBatchContext
         if (_individualAck is null)
             return;
 
+        var allIndividual = _count > 0;
         using var tx = _queue.Store.BeginTransaction();
         for (var i = 0; i < _count; i++)
         {
             if (_individualAck[i])
                 _queue.Store.SuccessfullyReceived(tx, _messages[i]);
+            else
+                allIndividual = false;
         }
         tx.Commit();
+        if (allIndividual)
+            _committedAll = true;
     }
 }
