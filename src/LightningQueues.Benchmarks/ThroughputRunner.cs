@@ -123,6 +123,33 @@ public static class ThroughputRunner
             payloadSize: 64,
             options: null);
 
+        // 8. End-to-end Zero-Copy MVCC Mmap Consumer API (ProcessBatchesAsync)
+        await RunEndToEndProcessBatchesAsync(
+            name: "E2E ProcessBatches 64B (Max, 0-copy)",
+            messageCount: quick ? 20_000 : 100_000,
+            payloadSize: 64,
+            options: LmdbStorageOptions.MaxThroughput());
+
+        await RunEndToEndProcessBatchesAsync(
+            name: "E2E ProcessBatches 1KB (Max, 0-copy)",
+            messageCount: quick ? 20_000 : 50_000,
+            payloadSize: 1024,
+            options: LmdbStorageOptions.MaxThroughput());
+
+        await RunEndToEndProcessBatchesAsync(
+            name: "E2E ProcessBatches 64B (Durable)",
+            messageCount: quick ? 5_000 : 20_000,
+            payloadSize: 64,
+            options: null);
+
+        // 9. End-to-end Pipelined Multi-Destination Fan-Out (4 concurrent receivers)
+        await RunMultiDestinationFanOutAsync(
+            name: "E2E 4-Dest FanOut 64B (Max, 0-copy)",
+            destinationCount: 4,
+            messagesPerDestination: quick ? 5_000 : 25_000,
+            payloadSize: 64,
+            options: LmdbStorageOptions.MaxThroughput());
+
         Console.WriteLine(new string('=', 96));
     }
 
@@ -633,6 +660,212 @@ public static class ThroughputRunner
         {
             sender.Dispose();
             receiver.Dispose();
+            try { Directory.Delete(basePath, true); } catch { }
+        }
+    }
+
+    private static async Task RunEndToEndProcessBatchesAsync(
+        string name,
+        int messageCount,
+        int payloadSize,
+        LmdbStorageOptions? options)
+    {
+        var basePath = Path.Combine(Path.GetTempPath(), "lq-throughput", Guid.NewGuid().ToString("N"));
+        var senderPath = Path.Combine(basePath, "sender");
+        var receiverPath = Path.Combine(basePath, "receiver");
+        Directory.CreateDirectory(senderPath);
+        Directory.CreateDirectory(receiverPath);
+
+        var envConfig = new EnvironmentConfiguration { MapSize = 1024L * 1024 * 512, MaxDatabases = 5 };
+        using var sender = new QueueConfiguration()
+            .WithDefaults()
+            .StoreWithLmdb(senderPath, envConfig, options)
+            .BuildQueue();
+        using var receiver = new QueueConfiguration()
+            .WithDefaults()
+            .StoreWithLmdb(receiverPath, envConfig, options)
+            .BuildQueue();
+
+        sender.CreateQueue("sender");
+        receiver.CreateQueue("receiver");
+        sender.Start();
+        receiver.Start();
+
+        var destUri = $"lq.tcp://{receiver.Endpoint}";
+        var payload = new byte[payloadSize];
+        new Random(42).NextBytes(payload);
+
+        try
+        {
+            var (warmMsgs, warmIds) = BuildMessages(destUri, payload, 200);
+            await RunProcessBatchesPassAsync(sender, receiver, warmMsgs, warmIds);
+
+            var (timedMsgs, timedIds) = BuildMessages(destUri, payload, messageCount);
+
+            GC.Collect(2, GCCollectionMode.Forced, blocking: true);
+            var gen0Before = GC.CollectionCount(0);
+            var gen1Before = GC.CollectionCount(1);
+            var gen2Before = GC.CollectionCount(2);
+            var allocBefore = GC.GetTotalAllocatedBytes(precise: true);
+
+            var sw = Stopwatch.StartNew();
+            await RunProcessBatchesPassAsync(sender, receiver, timedMsgs, timedIds);
+            sw.Stop();
+
+            var allocAfter = GC.GetTotalAllocatedBytes(precise: true);
+            PrintRow(name, messageCount, payloadSize, sw.Elapsed, allocAfter - allocBefore,
+                GC.CollectionCount(0) - gen0Before,
+                GC.CollectionCount(1) - gen1Before,
+                GC.CollectionCount(2) - gen2Before);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"{name,-42} | FAILED: {ex.GetType().Name}: {ex.Message}");
+        }
+        finally
+        {
+            sender.Dispose();
+            receiver.Dispose();
+            try { Directory.Delete(basePath, true); } catch { }
+        }
+    }
+
+    private static async Task RunProcessBatchesPassAsync(Queue sender, Queue receiver, Message[] messages, HashSet<Guid> expectedIds)
+    {
+        var remaining = messages.Length;
+        long checksum = 0;
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+
+        var receiveTask = Task.Run(() => receiver.ProcessBatchesAsync("receiver", batch =>
+        {
+            for (var i = 0; i < batch.Count; i++)
+            {
+                var view = batch[i];
+                var data = view.Data;
+                if (data.Length > 0)
+                    checksum += data[0];
+                if (expectedIds.Remove(view.Id.MessageIdentifier))
+                    remaining--;
+            }
+            batch.SuccessfullyReceivedAll();
+            return remaining > 0;
+        }, maxBatchSize: 512, pollIntervalInMilliseconds: 10, cancellationToken: cts.Token), cts.Token);
+
+        sender.Send(messages.AsSpan());
+        await receiveTask;
+        GC.KeepAlive(checksum);
+    }
+
+    private static async Task RunMultiDestinationFanOutAsync(
+        string name,
+        int destinationCount,
+        int messagesPerDestination,
+        int payloadSize,
+        LmdbStorageOptions? options)
+    {
+        var totalMessages = destinationCount * messagesPerDestination;
+        var basePath = Path.Combine(Path.GetTempPath(), "lq-throughput", Guid.NewGuid().ToString("N"));
+        var senderPath = Path.Combine(basePath, "sender");
+        Directory.CreateDirectory(senderPath);
+
+        var envConfig = new EnvironmentConfiguration { MapSize = 1024L * 1024 * 512, MaxDatabases = 5 };
+        using var sender = new QueueConfiguration()
+            .WithDefaults()
+            .StoreWithLmdb(senderPath, envConfig, options)
+            .BuildQueue();
+        sender.CreateQueue("sender");
+        sender.Start();
+
+        var receivers = new Queue[destinationCount];
+        var destUris = new string[destinationCount];
+        for (var d = 0; d < destinationCount; d++)
+        {
+            var rPath = Path.Combine(basePath, $"receiver-{d}");
+            Directory.CreateDirectory(rPath);
+            receivers[d] = new QueueConfiguration()
+                .WithDefaults()
+                .StoreWithLmdb(rPath, envConfig, options)
+                .BuildQueue();
+            receivers[d].CreateQueue("receiver");
+            receivers[d].Start();
+            destUris[d] = $"lq.tcp://{receivers[d].Endpoint}";
+        }
+
+        var payload = new byte[payloadSize];
+        new Random(42).NextBytes(payload);
+
+        try
+        {
+            // Warm up all destination connections
+            for (var d = 0; d < destinationCount; d++)
+            {
+                var (wMsgs, wIds) = BuildMessages(destUris[d], payload, 200);
+                await RunProcessBatchesPassAsync(sender, receivers[d], wMsgs, wIds);
+            }
+
+            // Build interleaved 500-message bursts across all destinations
+            const int burst = 500;
+            var burstsPerDest = messagesPerDestination / burst;
+            var bursts = new List<Message[]>(burstsPerDest * destinationCount);
+            var expectedPerDest = new HashSet<Guid>[destinationCount];
+            for (var d = 0; d < destinationCount; d++)
+                expectedPerDest[d] = new HashSet<Guid>(messagesPerDestination);
+
+            for (var b = 0; b < burstsPerDest; b++)
+            {
+                for (var d = 0; d < destinationCount; d++)
+                {
+                    var (bMsgs, bIds) = BuildMessages(destUris[d], payload, burst);
+                    bursts.Add(bMsgs);
+                    foreach (var id in bIds)
+                        expectedPerDest[d].Add(id);
+                }
+            }
+
+            GC.Collect(2, GCCollectionMode.Forced, blocking: true);
+            var gen0Before = GC.CollectionCount(0);
+            var gen1Before = GC.CollectionCount(1);
+            var gen2Before = GC.CollectionCount(2);
+            var allocBefore = GC.GetTotalAllocatedBytes(precise: true);
+
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+            var sw = Stopwatch.StartNew();
+
+            var receiveTasks = new Task[destinationCount];
+            for (var d = 0; d < destinationCount; d++)
+            {
+                var rec = receivers[d];
+                var expected = expectedPerDest[d];
+                receiveTasks[d] = Task.Run(() => rec.ProcessBatchesAsync("receiver", batch =>
+                {
+                    for (var i = 0; i < batch.Count; i++)
+                        expected.Remove(batch[i].Id.MessageIdentifier);
+                    batch.SuccessfullyReceivedAll();
+                    return expected.Count > 0;
+                }, maxBatchSize: 512, pollIntervalInMilliseconds: 10, cancellationToken: cts.Token), cts.Token);
+            }
+
+            for (var i = 0; i < bursts.Count; i++)
+                sender.Send(bursts[i].AsSpan());
+
+            await Task.WhenAll(receiveTasks);
+            sw.Stop();
+
+            var allocAfter = GC.GetTotalAllocatedBytes(precise: true);
+            PrintRow(name, totalMessages, payloadSize, sw.Elapsed, allocAfter - allocBefore,
+                GC.CollectionCount(0) - gen0Before,
+                GC.CollectionCount(1) - gen1Before,
+                GC.CollectionCount(2) - gen2Before);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"{name,-42} | FAILED: {ex.GetType().Name}: {ex.Message}");
+        }
+        finally
+        {
+            sender.Dispose();
+            for (var d = 0; d < destinationCount; d++)
+                receivers[d].Dispose();
             try { Directory.Delete(basePath, true); } catch { }
         }
     }

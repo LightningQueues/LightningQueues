@@ -121,7 +121,7 @@ public class SendingProtocol(IMessageStore store, IStreamSecurity security, IMes
         await securedStream.WriteAsync(Constants.AcknowledgedMemory, token).ConfigureAwait(false);
         Logger.SenderSuccessfullyWroteAcknowledgement();
 
-        store.SuccessfullySentByFlatIds(group.FlatMessageIds, group.MessageCount);
+        store.SuccessfullySentByFlatIds(group.FlatMessageIds, group.StorageKeyCount);
         Logger.SenderStorageSuccessfullySent();
     }
 

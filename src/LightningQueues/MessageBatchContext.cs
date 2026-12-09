@@ -13,6 +13,8 @@ public sealed class MessageBatchContext
     private readonly string _queueName;
     private Message[] _messages;
     private int _count;
+    private byte[]? _storageKeys;
+    private int _storageKeyCount;
     private long _readWriteGeneration = -1;
     private bool _ackAll;
     private bool[]? _individualAck;
@@ -25,11 +27,13 @@ public sealed class MessageBatchContext
         _count = count;
     }
 
-    internal void Reset(Message[] messages, int count, long readWriteGeneration = -1)
+    internal void Reset(Message[] messages, int count, long readWriteGeneration = -1, byte[]? storageKeys = null, int storageKeyCount = 0)
     {
         _messages = messages;
         _count = count;
         _readWriteGeneration = readWriteGeneration;
+        _storageKeys = storageKeys;
+        _storageKeyCount = storageKeyCount;
         _ackAll = false;
         if (_individualAck is not null)
             Array.Clear(_individualAck);
@@ -72,10 +76,19 @@ public sealed class MessageBatchContext
     {
         if (_ackAll)
         {
-            if (_readWriteGeneration >= 0 && _queue.Store is LmdbMessageStore lmdbStore)
-                lmdbStore.DeleteIncomingByQueueFast(_queueName, _messages.AsSpan(0, _count), _readWriteGeneration);
+            if (_queue.Store is LmdbMessageStore lmdbStore)
+            {
+                if (_storageKeys is not null && _storageKeyCount > 0)
+                    lmdbStore.DeleteIncomingByStorageKeysFast(_queueName, _storageKeys.AsSpan(0, _storageKeyCount * 16), _storageKeyCount, _readWriteGeneration);
+                else if (_readWriteGeneration >= 0)
+                    lmdbStore.DeleteIncomingByQueueFast(_queueName, _messages.AsSpan(0, _count), _readWriteGeneration);
+                else
+                    lmdbStore.DeleteIncomingByQueue(_queueName, _messages.AsSpan(0, _count));
+            }
             else
+            {
                 _queue.Store.DeleteIncomingByQueue(_queueName, _messages.AsSpan(0, _count));
+            }
             return;
         }
 

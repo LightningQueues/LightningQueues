@@ -218,6 +218,169 @@ public sealed class V2MessageSerializer : IMessageSerializer
         }
     }
 
+    /// <summary>
+    /// Computes the exact serialized byte size of a contiguous chunk of V2 messages and determines whether
+    /// all messages qualify for the zero-lookup template-stamped fast writer.
+    /// </summary>
+    internal static int GetBatchChunkPayloadSize(
+        ReadOnlySpan<Message> chunk,
+        ref EncodeMruCache mru,
+        out bool canUseTemplate,
+        out byte[]? sharedQueueUtf8,
+        out byte[]? sharedDestUtf8)
+    {
+        canUseTemplate = false;
+        sharedQueueUtf8 = null;
+        sharedDestUtf8 = null;
+
+        if (chunk.IsEmpty)
+            return 0;
+
+        ref readonly var first = ref chunk[0];
+        byte[]? qUtf8 = null;
+        byte[]? dUtf8 = null;
+        var templateEligible = BitConverter.IsLittleEndian
+            && first.Headers.Count == 0
+            && first.SubQueue.IsEmpty
+            && !first.DeliverBy.HasValue
+            && !first.MaxAttempts.HasValue
+            && first.SentAttempts == 0
+            && TryResolveCachedUtf8(first.Queue, ref mru.LastQueueText, ref mru.LastQueueUtf8, out qUtf8)
+            && TryResolveCachedUtf8(first.DestinationUri, ref mru.LastDestText, ref mru.LastDestUtf8, out dUtf8)
+            && (MessageFormatV2.HeaderSize + (qUtf8?.Length ?? 0) + (dUtf8?.Length ?? 0)) <= 512;
+
+        if (templateEligible)
+        {
+            var qText = mru.LastQueueText;
+            var dText = mru.LastDestText;
+            var qEmpty = first.Queue.IsEmpty;
+            var dEmpty = first.DestinationUri.IsEmpty;
+            var prefixLen = MessageFormatV2.HeaderSize + (qUtf8?.Length ?? 0) + (dUtf8?.Length ?? 0);
+            var total = prefixLen + first.Data.Length;
+
+            for (var i = 1; i < chunk.Length; i++)
+            {
+                ref readonly var m = ref chunk[i];
+                if (m.Headers.Count != 0
+                    || !m.SubQueue.IsEmpty
+                    || m.DeliverBy.HasValue
+                    || m.MaxAttempts.HasValue
+                    || m.SentAttempts != 0
+                    || m.Queue.IsEmpty != qEmpty
+                    || m.DestinationUri.IsEmpty != dEmpty)
+                {
+                    templateEligible = false;
+                    break;
+                }
+
+                if (!qEmpty && (!MemoryMarshal.TryGetString(m.Queue, out var mq, out var mqs, out var mql)
+                    || mqs != 0 || mql != mq.Length || !ReferenceEquals(mq, qText)))
+                {
+                    templateEligible = false;
+                    break;
+                }
+
+                if (!dEmpty && (!MemoryMarshal.TryGetString(m.DestinationUri, out var md, out var mds, out var mdl)
+                    || mds != 0 || mdl != md.Length || !ReferenceEquals(md, dText)))
+                {
+                    templateEligible = false;
+                    break;
+                }
+
+                total += prefixLen + m.Data.Length;
+            }
+
+            if (templateEligible)
+            {
+                canUseTemplate = true;
+                sharedQueueUtf8 = qUtf8;
+                sharedDestUtf8 = dUtf8;
+                return total;
+            }
+        }
+
+        // General exact-size path (handles headers, SubQueue, DeliverBy, MaxAttempts, or non-cached slices)
+        var exactTotal = 0;
+        for (var i = 0; i < chunk.Length; i++)
+            exactTotal += GetSerializedSize(in chunk[i]);
+        return exactTotal;
+    }
+
+    /// <summary>
+    /// Serializes a V2 batch record ([12-byte BatchRecordHeader][V2Msg0]...[V2MsgN-1]) directly into a
+    /// reserved LMDB mmap page. Uses a pre-built stack template when all messages share Queue/Destination
+    /// and simple headers, eliminating per-message cache lookups and fixed-header field writes.
+    /// </summary>
+    internal static void WriteBatchChunkToReservedSpan(
+        Span<byte> reservedSpan,
+        ReadOnlySpan<Message> chunk,
+        int payloadBytes,
+        bool canUseTemplate,
+        byte[]? sharedQueueUtf8,
+        byte[]? sharedDestUtf8)
+    {
+        MessageFormatV2.WriteBatchRecordHeader(reservedSpan, chunk.Length, payloadBytes);
+        var pos = MessageFormatV2.BatchRecordHeaderSize;
+
+        if (canUseTemplate && BitConverter.IsLittleEndian)
+        {
+            var qLen = sharedQueueUtf8?.Length ?? 0;
+            var dLen = sharedDestUtf8?.Length ?? 0;
+            var templateLen = MessageFormatV2.HeaderSize + qLen + dLen;
+
+            Span<byte> template = stackalloc byte[templateLen];
+            template[..MessageFormatV2.HeaderSize].Clear();
+            ref var tpl = ref MemoryMarshal.GetReference(template);
+            var templateSourceId = chunk[0].Id.SourceInstanceId;
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref tpl, MessageFormatV2.OffsetSourceInstanceId), templateSourceId);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref tpl, MessageFormatV2.OffsetQueueByteLen), (ushort)qLen);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref tpl, MessageFormatV2.OffsetDestinationByteLen), (ushort)dLen);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref tpl, MessageFormatV2.OffsetFlags), MessageFormatV2.Version2);
+
+            if (qLen > 0)
+                Unsafe.CopyBlockUnaligned(ref Unsafe.Add(ref tpl, MessageFormatV2.HeaderSize), ref MemoryMarshal.GetArrayDataReference(sharedQueueUtf8!), (uint)qLen);
+            if (dLen > 0)
+                Unsafe.CopyBlockUnaligned(ref Unsafe.Add(ref tpl, MessageFormatV2.HeaderSize + qLen), ref MemoryMarshal.GetArrayDataReference(sharedDestUtf8!), (uint)dLen);
+
+            ref var dstBase = ref MemoryMarshal.GetReference(reservedSpan);
+            for (var i = 0; i < chunk.Length; i++)
+            {
+                ref readonly var msg = ref chunk[i];
+                var dataSpan = msg.Data.Span;
+                var dataLen = dataSpan.Length;
+                var totalLen = templateLen + dataLen;
+                ref var msgDst = ref Unsafe.Add(ref dstBase, pos);
+
+                // Stamp the pre-built [72B header + Queue UTF-8 + Dest UTF-8] template in one copy
+                Unsafe.CopyBlockUnaligned(ref msgDst, ref tpl, (uint)templateLen);
+
+                // Fill only the per-message varying fields
+                Unsafe.WriteUnaligned(ref msgDst, totalLen);
+                if (msg.Id.SourceInstanceId != templateSourceId)
+                    Unsafe.WriteUnaligned(ref Unsafe.Add(ref msgDst, MessageFormatV2.OffsetSourceInstanceId), msg.Id.SourceInstanceId);
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref msgDst, MessageFormatV2.OffsetMessageIdentifier), msg.Id.MessageIdentifier);
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref msgDst, MessageFormatV2.OffsetSentAt), msg.SentAt.ToBinary());
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref msgDst, MessageFormatV2.OffsetDataLength), dataLen);
+
+                if (dataLen > 0)
+                {
+                    Unsafe.CopyBlockUnaligned(
+                        ref Unsafe.Add(ref msgDst, templateLen),
+                        ref MemoryMarshal.GetReference(dataSpan),
+                        (uint)dataLen);
+                }
+
+                pos += totalLen;
+            }
+            return;
+        }
+
+        for (var i = 0; i < chunk.Length; i++)
+        {
+            pos += WriteMessage(reservedSpan.Slice(pos), in chunk[i]);
+        }
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static byte[]? TryGetCachedUtf8(ReadOnlyMemory<char> mem)
     {

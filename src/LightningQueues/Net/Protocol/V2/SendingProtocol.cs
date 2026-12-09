@@ -143,9 +143,9 @@ public sealed class SendingProtocol(
         Logger.SenderSuccessfullyReadReceived();
 
         if (group.OutgoingWriteGeneration >= 0 && store is LmdbMessageStore lmdbStore)
-            lmdbStore.SuccessfullySentByFlatIdsFast(group.FlatMessageIds, group.MessageCount, group.OutgoingWriteGeneration);
+            lmdbStore.SuccessfullySentByFlatIdsFast(group.FlatMessageIds, group.StorageKeyCount, group.OutgoingWriteGeneration);
         else
-            store.SuccessfullySentByFlatIds(group.FlatMessageIds, group.MessageCount);
+            store.SuccessfullySentByFlatIds(group.FlatMessageIds, group.StorageKeyCount);
         Logger.SenderStorageSuccessfullySent();
     }
 

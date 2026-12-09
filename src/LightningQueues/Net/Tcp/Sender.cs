@@ -44,6 +44,17 @@ public class Sender : IDisposable
     private readonly ConcurrentDictionary<string, CachedEndpointInfo> _uriCache = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _stringCache = new(StringComparer.Ordinal);
 
+    // Reusable per-Sender scratch collections for multi-destination dispatch (accessed only on StartSendingAsync loop)
+    private readonly Dictionary<string, EndpointGroupBucket> _multiBuckets = new(StringComparer.Ordinal);
+    private readonly List<EndpointGroupBucket> _activeBuckets = new(8);
+    private readonly List<Task> _multiTasks = new(8);
+
+    private sealed class EndpointGroupBucket(CachedEndpointInfo info)
+    {
+        public CachedEndpointInfo Info { get; set; } = info;
+        public List<PooledOutgoingGroup> Groups { get; } = new(4);
+    }
+
     private sealed class CachedDnsEntry
     {
         public required IPAddress[] Addresses { get; init; }
@@ -268,6 +279,7 @@ public class Sender : IDisposable
         var lastKey = new byte[16];
         var targetDestBuf = new byte[256];
         var targetQueueBuf = new byte[128];
+        var preferMultiDestPipeline = false;
 
         using var singleTimeoutCts = new CancellationTokenSource();
         using var singleShutdownReg = cancellationToken.UnsafeRegister(
@@ -293,6 +305,7 @@ public class Sender : IDisposable
 
                 if (readCount == 0)
                 {
+                    preferMultiDestPipeline = false;
                     await _outgoingSignal.WaitAsync(pollInterval, cancellationToken).ConfigureAwait(false);
                     continue;
                 }
@@ -300,7 +313,29 @@ public class Sender : IDisposable
                 if (outgoingGen >= 0 && groups.Count == 1)
                     groups[0].OutgoingWriteGeneration = outgoingGen;
 
-                // V2 Pipelined fast path: when additional outgoing batches remain for a single route, overlap LMDB reads,
+                // V2 Pipelined Multi-Destination Fan-Out fast path:
+                // When backlog spans multiple destinations (or a single-dest pipeline just detected a route switch),
+                // stream batches continuously to concurrent per-destination pipelined workers with zero stop-and-wait.
+                if (v2Protocol is not null
+                    && _maxInFlightBatches > 1
+                    && hasMore
+                    && (groups.Count > 1 || preferMultiDestPipeline))
+                {
+                    preferMultiDestPipeline = false;
+                    await SendPipelinedMultiDestinationV2Async(
+                        v2Protocol,
+                        messageStore,
+                        lmdbStore,
+                        groups,
+                        nextGroups,
+                        lastKey,
+                        batchSize,
+                        cancellationToken).ConfigureAwait(false);
+                    groups.Clear();
+                    continue;
+                }
+
+                // V2 Pipelined Single-Route fast path: when additional outgoing batches remain for a single route, overlap LMDB reads,
                 // network writes, and coalesced binary ack deletes over one persistent connection.
                 if (v2Protocol is not null
                     && _maxInFlightBatches > 1
@@ -314,7 +349,7 @@ public class Sender : IDisposable
                     if (targetQueueBuf.Length < firstGroup.QueueUtf8Length)
                         targetQueueBuf = new byte[firstGroup.QueueUtf8Length];
 
-                    await SendPipelinedV2Async(
+                    var switchedRoute = await SendPipelinedV2Async(
                         v2Protocol,
                         messageStore,
                         lmdbStore,
@@ -327,8 +362,11 @@ public class Sender : IDisposable
                         ackedIdBatches,
                         batchSize,
                         cancellationToken).ConfigureAwait(false);
+                    preferMultiDestPipeline = switchedRoute;
                     continue;
                 }
+
+                preferMultiDestPipeline = false;
 
                 // Reuse CTS if uncancelled; recreate only if a previous operation timed out
                 CancellationToken sendToken;
@@ -398,67 +436,478 @@ public class Sender : IDisposable
         CancellationToken sendToken,
         CancellationToken shutdownToken)
     {
-        // Partition groups by destination endpoint so distinct destinations send in parallel
-        var byEndpoint = new Dictionary<string, (CachedEndpointInfo Info, List<PooledOutgoingGroup> Groups)>(StringComparer.Ordinal);
+        // Partition groups by destination endpoint using reusable buckets (zero per-batch Dictionary/List allocations)
+        _activeBuckets.Clear();
         for (var i = 0; i < groups.Count; i++)
         {
             var group = groups[i];
             var info = GetOrAddEndpointInfo(group.DestinationUtf8);
-            if (!byEndpoint.TryGetValue(info.EndpointKey, out var entry))
+            if (!_multiBuckets.TryGetValue(info.EndpointKey, out var bucket))
             {
-                entry = (info, new List<PooledOutgoingGroup>());
-                byEndpoint[info.EndpointKey] = entry;
+                bucket = new EndpointGroupBucket(info);
+                _multiBuckets[info.EndpointKey] = bucket;
             }
-            entry.Groups.Add(group);
+            if (bucket.Groups.Count == 0)
+                _activeBuckets.Add(bucket);
+            bucket.Groups.Add(group);
         }
 
-        if (byEndpoint.Count == 1)
+        try
         {
-            foreach (var entry in byEndpoint.Values)
+            if (_activeBuckets.Count == 1)
             {
-                for (var i = 0; i < entry.Groups.Count; i++)
+                var bucket = _activeBuckets[0];
+                for (var i = 0; i < bucket.Groups.Count; i++)
                 {
-                    var g = entry.Groups[i];
+                    var g = bucket.Groups[i];
                     try
                     {
-                        await SendPooledGroupAsync(entry.Info, g, sendToken, shutdownToken).ConfigureAwait(false);
+                        await SendPooledGroupAsync(bucket.Info, g, sendToken, shutdownToken).ConfigureAwait(false);
                     }
                     finally
                     {
                         g.Dispose();
                     }
                 }
+                return;
             }
-            return;
-        }
 
-        var tasks = new Task[byEndpoint.Count];
-        var idx = 0;
-        foreach (var entry in byEndpoint.Values)
-        {
-            var info = entry.Info;
-            var endpointGroups = entry.Groups;
-            tasks[idx++] = Task.Run(async () =>
+            _multiTasks.Clear();
+            for (var b = 0; b < _activeBuckets.Count; b++)
             {
-                for (var i = 0; i < endpointGroups.Count; i++)
-                {
-                    var g = endpointGroups[i];
-                    try
-                    {
-                        await SendPooledGroupAsync(info, g, sendToken, shutdownToken).ConfigureAwait(false);
-                    }
-                    finally
-                    {
-                        g.Dispose();
-                    }
-                }
-            }, shutdownToken);
-        }
+                var bucket = _activeBuckets[b];
+                _multiTasks.Add(SendEndpointBucketAsync(bucket.Info, bucket.Groups, sendToken, shutdownToken));
+            }
 
-        await Task.WhenAll(tasks).ConfigureAwait(false);
+            await Task.WhenAll(_multiTasks).ConfigureAwait(false);
+        }
+        finally
+        {
+            for (var b = 0; b < _activeBuckets.Count; b++)
+                _activeBuckets[b].Groups.Clear();
+            _activeBuckets.Clear();
+            _multiTasks.Clear();
+        }
     }
 
-    private async Task SendPipelinedV2Async(
+    private async Task SendEndpointBucketAsync(
+        CachedEndpointInfo info,
+        List<PooledOutgoingGroup> endpointGroups,
+        CancellationToken sendToken,
+        CancellationToken shutdownToken)
+    {
+        for (var i = 0; i < endpointGroups.Count; i++)
+        {
+            var g = endpointGroups[i];
+            try
+            {
+                await SendPooledGroupAsync(info, g, sendToken, shutdownToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                g.Dispose();
+            }
+        }
+    }
+
+    private sealed class EndpointFanOutWorker(CachedEndpointInfo info, int channelCapacity)
+    {
+        public CachedEndpointInfo Info { get; } = info;
+        public Channel<PooledOutgoingGroup> Input { get; } = Channel.CreateBounded<PooledOutgoingGroup>(
+            new BoundedChannelOptions(channelCapacity)
+            {
+                SingleWriter = true,
+                SingleReader = true,
+                FullMode = BoundedChannelFullMode.Wait
+            });
+        public Task? RunTask { get; set; }
+        public volatile bool Failed;
+    }
+
+    private async Task SendPipelinedMultiDestinationV2Async(
+        Protocol.V2.SendingProtocol v2Protocol,
+        IMessageStore messageStore,
+        LmdbMessageStore? lmdbStore,
+        List<PooledOutgoingGroup> initialGroups,
+        List<PooledOutgoingGroup> nextGroups,
+        byte[] lastKey,
+        int batchSize,
+        CancellationToken shutdownToken)
+    {
+        var workers = new Dictionary<string, EndpointFanOutWorker>(StringComparer.Ordinal);
+        var workerList = new List<EndpointFanOutWorker>(8);
+
+        async ValueTask DispatchGroupAsync(PooledOutgoingGroup group)
+        {
+            // Multi-destination concurrent deletes cannot assume whole-outgoing-DB ownership
+            group.OutgoingWriteGeneration = -1;
+            var info = GetOrAddEndpointInfo(group.DestinationUtf8);
+            if (!workers.TryGetValue(info.EndpointKey, out var worker))
+            {
+                worker = new EndpointFanOutWorker(info, _maxInFlightBatches);
+                workers[info.EndpointKey] = worker;
+                workerList.Add(worker);
+                worker.RunTask = RunEndpointPipelinedV2WorkerAsync(v2Protocol, messageStore, lmdbStore, worker, shutdownToken);
+            }
+
+            if (worker.Failed)
+            {
+                group.Dispose();
+                return;
+            }
+
+            if (!worker.Input.Writer.TryWrite(group))
+            {
+                try
+                {
+                    await worker.Input.Writer.WriteAsync(group, shutdownToken).ConfigureAwait(false);
+                }
+                catch
+                {
+                    group.Dispose();
+                }
+            }
+        }
+
+        try
+        {
+            // 1. Dispatch initial batch groups across endpoints
+            for (var i = 0; i < initialGroups.Count; i++)
+            {
+                var g = initialGroups[i];
+                initialGroups[i] = null!;
+                await DispatchGroupAsync(g).ConfigureAwait(false);
+            }
+            initialGroups.Clear();
+
+            // 2. Continuously read subsequent outgoing batches synchronously (closing LMDB read tx before any await)
+            //    and fan them out across all active per-endpoint V2 pipelines.
+            while (!shutdownToken.IsCancellationRequested)
+            {
+                nextGroups.Clear();
+                var nextCount = messageStore.ReadOutgoingGroups(
+                    nextGroups,
+                    batchSize,
+                    _maxBatchBytes,
+                    ConstantsV2.FrameHeaderSize,
+                    lastKey,
+                    lastKey,
+                    out var hasMore);
+
+                if (nextCount == 0)
+                    break;
+
+                for (var i = 0; i < nextGroups.Count; i++)
+                {
+                    var g = nextGroups[i];
+                    nextGroups[i] = null!;
+                    await DispatchGroupAsync(g).ConfigureAwait(false);
+                }
+                nextGroups.Clear();
+
+                if (!hasMore)
+                    break;
+            }
+        }
+        finally
+        {
+            for (var i = 0; i < initialGroups.Count; i++)
+                initialGroups[i]?.Dispose();
+            initialGroups.Clear();
+            for (var i = 0; i < nextGroups.Count; i++)
+                nextGroups[i]?.Dispose();
+            nextGroups.Clear();
+
+            for (var i = 0; i < workerList.Count; i++)
+                workerList[i].Input.Writer.TryComplete();
+
+            for (var i = 0; i < workerList.Count; i++)
+            {
+                var task = workerList[i].RunTask;
+                if (task is not null)
+                    await task.ConfigureAwait(false);
+            }
+        }
+    }
+
+    private async Task RunEndpointPipelinedV2WorkerAsync(
+        Protocol.V2.SendingProtocol v2Protocol,
+        IMessageStore messageStore,
+        LmdbMessageStore? lmdbStore,
+        EndpointFanOutWorker worker,
+        CancellationToken shutdownToken)
+    {
+        var endpointInfo = worker.Info;
+        var uri = endpointInfo.Uri;
+        var inputReader = worker.Input.Reader;
+        PooledOutgoingGroup? firstGroup = null;
+        PooledTcpClient? pooledClient = null;
+
+        try
+        {
+            if (!await inputReader.WaitToReadAsync(shutdownToken).ConfigureAwait(false)
+                || !inputReader.TryRead(out firstGroup))
+            {
+                return;
+            }
+
+            using var initialTimeout = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken);
+            initialTimeout.CancelAfter(_sendTimeout);
+
+            var (client, reused) = await GetConnectionAsync(endpointInfo, initialTimeout.Token).ConfigureAwait(false);
+            pooledClient = client;
+
+            int firstSeqId;
+            try
+            {
+                firstSeqId = await v2Protocol.WritePipelinedFrameAsync(pooledClient.Stream, firstGroup, initialTimeout.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (reused && ex is IOException or SocketException or ProtocolViolationException)
+            {
+                pooledClient.Dispose();
+                pooledClient = await CreateFreshConnectionAsync(endpointInfo, initialTimeout.Token).ConfigureAwait(false);
+                firstSeqId = await v2Protocol.WritePipelinedFrameAsync(pooledClient.Stream, firstGroup, initialTimeout.Token).ConfigureAwait(false);
+            }
+
+            var inFlight = Channel.CreateBounded<(int SeqId, PooledOutgoingGroup Group)>(new BoundedChannelOptions(_maxInFlightBatches)
+            {
+                SingleWriter = true,
+                SingleReader = true,
+                FullMode = BoundedChannelFullMode.Wait
+            });
+            inFlight.Writer.TryWrite((firstSeqId, firstGroup));
+            firstGroup = null;
+
+            using var pipeCts = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken);
+            var stream = pooledClient.Stream;
+            var connectionHealthy = true;
+            var ackedGroups = new List<PooledOutgoingGroup>(_maxInFlightBatches);
+            var ackedIdBatches = new ReadOnlyMemory<byte>[_maxInFlightBatches];
+
+            var ackReaderTask = Task.Run(async () =>
+            {
+                const int ackBufSize = ConstantsV2.AckFrameSize * 32;
+                var ackBuf = ArrayPool<byte>.Shared.Rent(ackBufSize);
+                var buffered = 0;
+                var consumed = 0;
+
+                using var ackTimeoutCts = new CancellationTokenSource();
+                using var ackPipeReg = pipeCts.Token.UnsafeRegister(
+                    static state => ((CancellationTokenSource)state!).Cancel(),
+                    ackTimeoutCts);
+
+                try
+                {
+                    while (await inFlight.Reader.WaitToReadAsync(pipeCts.Token).ConfigureAwait(false))
+                    {
+                        while (inFlight.Reader.TryRead(out var firstItem))
+                        {
+                            ackedGroups.Clear();
+                            var ackedCount = 0;
+                            var currentItem = firstItem;
+                            var processingBatch = true;
+
+                            try
+                            {
+                                while (processingBatch)
+                                {
+                                    while (buffered - consumed < ConstantsV2.AckFrameSize)
+                                    {
+                                        if (consumed > 0)
+                                        {
+                                            var rem = buffered - consumed;
+                                            if (rem > 0)
+                                                Buffer.BlockCopy(ackBuf, consumed, ackBuf, 0, rem);
+                                            buffered = rem;
+                                            consumed = 0;
+                                        }
+
+                                        ackTimeoutCts.CancelAfter(_sendTimeout);
+                                        int read;
+                                        try
+                                        {
+                                            read = await stream.ReadAsync(ackBuf.AsMemory(buffered, ackBufSize - buffered), ackTimeoutCts.Token).ConfigureAwait(false);
+                                        }
+                                        finally
+                                        {
+                                            if (!ackTimeoutCts.IsCancellationRequested)
+                                                ackTimeoutCts.CancelAfter(Timeout.Infinite);
+                                        }
+
+                                        if (read == 0)
+                                            throw new ProtocolViolationException("Connection closed before V2 ack was received");
+                                        buffered += read;
+                                    }
+
+                                    var ackSeqId = BinaryPrimitives.ReadInt32LittleEndian(ackBuf.AsSpan(consumed));
+                                    var status = ackBuf[consumed + 4];
+                                    consumed += ConstantsV2.AckFrameSize;
+
+                                    if (ackSeqId != currentItem.SeqId)
+                                    {
+                                        currentItem.Group.Dispose();
+                                        throw new ProtocolViolationException($"V2 ack sequence mismatch: expected {currentItem.SeqId}, got {ackSeqId}");
+                                    }
+
+                                    if (status == ConstantsV2.StatusReceived)
+                                    {
+                                        ackedGroups.Add(currentItem.Group);
+                                        if (ackedCount < ackedIdBatches.Length)
+                                            ackedIdBatches[ackedCount] = currentItem.Group.FlatMessageIdsMemory;
+                                        ackedCount++;
+
+                                        if (buffered - consumed >= ConstantsV2.AckFrameSize
+                                            && ackedCount < ackedIdBatches.Length
+                                            && inFlight.Reader.TryRead(out var nextItem))
+                                        {
+                                            currentItem = nextItem;
+                                            continue;
+                                        }
+                                        processingBatch = false;
+                                    }
+                                    else
+                                    {
+                                        FlushAckedGroups(messageStore, lmdbStore, ackedGroups, ackedIdBatches, ackedCount);
+                                        ackedCount = 0;
+                                        ackedGroups.Clear();
+
+                                        try
+                                        {
+                                            if (status == ConstantsV2.StatusQueueDoesNotExist)
+                                            {
+                                                _logger.SenderQueueDoesNotExistError(uri, new QueueDoesNotExistException("Destination queue does not exist."));
+                                                await RecordFailureAsync(currentItem.Group, shouldRetry: true, splitByQueue: true, shutdownToken).ConfigureAwait(false);
+                                            }
+                                            else
+                                            {
+                                                Protocol.V2.SendingProtocol.ThrowIfAckError(status);
+                                            }
+                                        }
+                                        finally
+                                        {
+                                            currentItem.Group.Dispose();
+                                        }
+
+                                        processingBatch = false;
+                                    }
+                                }
+
+                                if (ackedCount > 0)
+                                {
+                                    FlushAckedGroups(messageStore, lmdbStore, ackedGroups, ackedIdBatches, ackedCount);
+                                    ackedGroups.Clear();
+                                }
+                            }
+                            catch
+                            {
+                                for (var i = 0; i < ackedGroups.Count; i++)
+                                    ackedGroups[i].Dispose();
+                                ackedGroups.Clear();
+                                throw;
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex) when (!shutdownToken.IsCancellationRequested)
+                {
+                    connectionHealthy = false;
+                    worker.Failed = true;
+                    _logger.SenderSendingError(uri, ex);
+                    await pipeCts.CancelAsync().ConfigureAwait(false);
+
+                    while (inFlight.Reader.TryRead(out var remaining))
+                        remaining.Group.Dispose();
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(ackBuf);
+                }
+            }, CancellationToken.None);
+
+            using var writeTimeoutCts = new CancellationTokenSource();
+            using var writePipeReg = pipeCts.Token.UnsafeRegister(
+                static state => ((CancellationTokenSource)state!).Cancel(),
+                writeTimeoutCts);
+            try
+            {
+                while (!pipeCts.IsCancellationRequested && await inputReader.WaitToReadAsync(pipeCts.Token).ConfigureAwait(false))
+                {
+                    while (!pipeCts.IsCancellationRequested && inputReader.TryRead(out var nextGroup))
+                    {
+                        try
+                        {
+                            if (!await inFlight.Writer.WaitToWriteAsync(pipeCts.Token).ConfigureAwait(false))
+                            {
+                                nextGroup.Dispose();
+                                break;
+                            }
+
+                            writeTimeoutCts.CancelAfter(_sendTimeout);
+                            int seqId;
+                            try
+                            {
+                                seqId = await v2Protocol.WritePipelinedFrameAsync(stream, nextGroup, writeTimeoutCts.Token).ConfigureAwait(false);
+                            }
+                            finally
+                            {
+                                if (!writeTimeoutCts.IsCancellationRequested)
+                                    writeTimeoutCts.CancelAfter(Timeout.Infinite);
+                            }
+
+                            inFlight.Writer.TryWrite((seqId, nextGroup));
+                            nextGroup = null!;
+                        }
+                        catch
+                        {
+                            nextGroup?.Dispose();
+                            connectionHealthy = false;
+                            worker.Failed = true;
+                            await pipeCts.CancelAsync().ConfigureAwait(false);
+                            break;
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (pipeCts.IsCancellationRequested)
+            {
+            }
+            finally
+            {
+                inFlight.Writer.TryComplete();
+                await ackReaderTask.ConfigureAwait(false);
+            }
+
+            if (connectionHealthy)
+            {
+                ReturnConnection(pooledClient);
+                pooledClient = null;
+            }
+        }
+        catch (SocketException ex) when (ex.SocketErrorCode == SocketError.HostNotFound)
+        {
+            worker.Failed = true;
+            _logger.SenderSendingError(uri, ex);
+            if (firstGroup is not null)
+                await RecordFailureAsync(firstGroup, shouldRetry: false, splitByQueue: false, shutdownToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!shutdownToken.IsCancellationRequested)
+        {
+            worker.Failed = true;
+            _logger.SenderSendingError(uri, ex);
+            if (firstGroup is not null)
+                await RecordFailureAsync(firstGroup, shouldRetry: true, splitByQueue: false, shutdownToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            firstGroup?.Dispose();
+            pooledClient?.Dispose();
+            // Drain any remaining queued groups so pooled buffers are never leaked
+            while (inputReader.TryRead(out var leftover))
+                leftover.Dispose();
+        }
+    }
+
+    private async Task<bool> SendPipelinedV2Async(
         Protocol.V2.SendingProtocol v2Protocol,
         IMessageStore messageStore,
         LmdbMessageStore? lmdbStore,
@@ -472,6 +921,7 @@ public class Sender : IDisposable
         int batchSize,
         CancellationToken shutdownToken)
     {
+        var switchedRoute = false;
         var endpointInfo = GetOrAddEndpointInfo(firstGroup.DestinationUtf8);
         var uri = endpointInfo.Uri;
         var targetDestLen = firstGroup.DestinationUtf8Length;
@@ -691,6 +1141,7 @@ public class Sender : IDisposable
                     if (nextGroups.Count != 1
                         || !nextGroups[0].MatchesRoute(targetDestBuf.AsSpan(0, targetDestLen), targetQueueBuf.AsSpan(0, targetQueueLen)))
                     {
+                        switchedRoute = true;
                         for (var i = 0; i < nextGroups.Count; i++)
                             nextGroups[i].Dispose();
                         nextGroups.Clear();
@@ -766,6 +1217,8 @@ public class Sender : IDisposable
             firstGroup?.Dispose();
             pooledClient?.Dispose();
         }
+
+        return switchedRoute;
     }
 
     private static void FlushAckedGroups(
@@ -784,9 +1237,9 @@ public class Sender : IDisposable
             {
                 var g = ackedGroups[0];
                 if (lmdbStore is not null && g.OutgoingWriteGeneration >= 0)
-                    lmdbStore.SuccessfullySentByFlatIdsFast(g.FlatMessageIds, g.MessageCount, g.OutgoingWriteGeneration);
+                    lmdbStore.SuccessfullySentByFlatIdsFast(g.FlatMessageIds, g.StorageKeyCount, g.OutgoingWriteGeneration);
                 else
-                    messageStore.SuccessfullySentByFlatIds(g.FlatMessageIds, g.MessageCount);
+                    messageStore.SuccessfullySentByFlatIds(g.FlatMessageIds, g.StorageKeyCount);
             }
             else if (lmdbStore is not null)
             {

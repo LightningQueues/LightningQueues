@@ -181,13 +181,28 @@ public class Queue : IDisposable, IAsyncDisposable
                 }
 
                 // Read a bounded batch into pooled Message[] and release the read tx IMMEDIATELY before yielding
-                var readCount = Store.ReadIncomingBatch(
-                    queueName,
-                    batchBuffer.AsSpan(0, receiveBatchSize),
-                    hasPrevBatch ? prevFirstKey : ReadOnlySpan<byte>.Empty,
-                    hasPrevBatch ? prevLastKey : ReadOnlySpan<byte>.Empty,
-                    nextFirstKey,
-                    nextLastKey);
+                byte[]? unusedSlab = null;
+                var hasMore = false;
+                var readCount = lmdbStore is not null
+                    ? lmdbStore.ReadIncomingBatchWithKeys(
+                        queueName,
+                        batchBuffer.AsSpan(0, receiveBatchSize),
+                        hasPrevBatch ? prevFirstKey : ReadOnlySpan<byte>.Empty,
+                        hasPrevBatch ? prevLastKey : ReadOnlySpan<byte>.Empty,
+                        nextFirstKey,
+                        nextLastKey,
+                        Span<byte>.Empty,
+                        out _,
+                        out hasMore,
+                        usePooledSlab: false,
+                        ref unusedSlab)
+                    : Store.ReadIncomingBatch(
+                        queueName,
+                        batchBuffer.AsSpan(0, receiveBatchSize),
+                        hasPrevBatch ? prevFirstKey : ReadOnlySpan<byte>.Empty,
+                        hasPrevBatch ? prevLastKey : ReadOnlySpan<byte>.Empty,
+                        nextFirstKey,
+                        nextLastKey);
 
                 if (readCount > 0)
                 {
@@ -206,7 +221,7 @@ public class Queue : IDisposable, IAsyncDisposable
                         yield return new MessageContext(in batchBuffer[i], this, cachedQueueDbi);
                     }
 
-                    if (readCount == receiveBatchSize)
+                    if (hasMore || readCount == receiveBatchSize)
                         continue;
                 }
 
@@ -260,6 +275,7 @@ public class Queue : IDisposable, IAsyncDisposable
         var pollInterval = TimeSpan.FromMilliseconds(pollIntervalInMilliseconds);
         var signal = GetOrCreateIncomingSignal(queueName);
         var batchBuffer = ArrayPool<Message>.Shared.Rent(maxBatchSize);
+        var storageKeysBuffer = lmdbStore is not null ? ArrayPool<byte>.Shared.Rent(maxBatchSize * 16) : null;
         var batchContext = new MessageBatchContext(this, queueName, batchBuffer, 0);
         byte[]? pooledPayloadSlab = null;
         var prevFirstKey = new byte[16];
@@ -285,22 +301,37 @@ public class Queue : IDisposable, IAsyncDisposable
                 }
 
                 var readWriteGen = lmdbStore is not null ? lmdbStore.CaptureWriteGeneration() : -1;
-                var readCount = poolPayloads
-                    ? Store.ReadIncomingBatch(
+                var storageKeyCount = 0;
+                var hasMore = false;
+                var readCount = lmdbStore is not null
+                    ? lmdbStore.ReadIncomingBatchWithKeys(
                         queueName,
                         batchBuffer.AsSpan(0, maxBatchSize),
                         hasPrevBatch ? prevFirstKey : ReadOnlySpan<byte>.Empty,
                         hasPrevBatch ? prevLastKey : ReadOnlySpan<byte>.Empty,
                         nextFirstKey,
                         nextLastKey,
+                        storageKeysBuffer.AsSpan(0, maxBatchSize * 16),
+                        out storageKeyCount,
+                        out hasMore,
+                        poolPayloads,
                         ref pooledPayloadSlab)
-                    : Store.ReadIncomingBatch(
-                        queueName,
-                        batchBuffer.AsSpan(0, maxBatchSize),
-                        hasPrevBatch ? prevFirstKey : ReadOnlySpan<byte>.Empty,
-                        hasPrevBatch ? prevLastKey : ReadOnlySpan<byte>.Empty,
-                        nextFirstKey,
-                        nextLastKey);
+                    : poolPayloads
+                        ? Store.ReadIncomingBatch(
+                            queueName,
+                            batchBuffer.AsSpan(0, maxBatchSize),
+                            hasPrevBatch ? prevFirstKey : ReadOnlySpan<byte>.Empty,
+                            hasPrevBatch ? prevLastKey : ReadOnlySpan<byte>.Empty,
+                            nextFirstKey,
+                            nextLastKey,
+                            ref pooledPayloadSlab)
+                        : Store.ReadIncomingBatch(
+                            queueName,
+                            batchBuffer.AsSpan(0, maxBatchSize),
+                            hasPrevBatch ? prevFirstKey : ReadOnlySpan<byte>.Empty,
+                            hasPrevBatch ? prevLastKey : ReadOnlySpan<byte>.Empty,
+                            nextFirstKey,
+                            nextLastKey);
 
                 if (readCount > 0)
                 {
@@ -308,10 +339,10 @@ public class Queue : IDisposable, IAsyncDisposable
                     Buffer.BlockCopy(nextLastKey, 0, prevLastKey, 0, 16);
                     hasPrevBatch = true;
 
-                    batchContext.Reset(batchBuffer, readCount, readWriteGen);
+                    batchContext.Reset(batchBuffer, readCount, readWriteGen, storageKeysBuffer, storageKeyCount);
                     yield return batchContext;
 
-                    if (readCount == maxBatchSize)
+                    if (hasMore || readCount == maxBatchSize)
                         continue;
                 }
 
@@ -328,8 +359,186 @@ public class Queue : IDisposable, IAsyncDisposable
         finally
         {
             ArrayPool<Message>.Shared.Return(batchBuffer, clearArray: true);
+            if (storageKeysBuffer is not null)
+                ArrayPool<byte>.Shared.Return(storageKeysBuffer);
             if (pooledPayloadSlab is not null)
                 ArrayPool<byte>.Shared.Return(pooledPayloadSlab);
+        }
+    }
+
+    /// <summary>
+    /// Synchronously processes up to <paramref name="maxBatchSize"/> messages from <paramref name="queueName"/>
+    /// with zero-copy access directly over LMDB's memory-mapped pages (V2 storage).
+    /// The LMDB read transaction begins, invokes <paramref name="handler"/>, and closes synchronously
+    /// on the calling thread before any acknowledgement write transaction executes.
+    /// </summary>
+    /// <returns>The number of messages processed (0 if the queue is empty).</returns>
+    public int TryProcessBatch(
+        string queueName,
+        MessageBatchHandler handler,
+        int maxBatchSize = 512)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxBatchSize, 1);
+
+        if (Store is LmdbMessageStore lmdbStore)
+        {
+            return lmdbStore.TryProcessIncomingBatch(
+                queueName,
+                batch =>
+                {
+                    handler(batch);
+                    return true;
+                },
+                maxBatchSize,
+                ReadOnlySpan<byte>.Empty,
+                ReadOnlySpan<byte>.Empty,
+                Span<byte>.Empty,
+                Span<byte>.Empty,
+                out _,
+                out _);
+        }
+
+        var rented = ArrayPool<Message>.Shared.Rent(maxBatchSize);
+        try
+        {
+            var count = Store.ReadIncomingBatch(
+                queueName,
+                rented.AsSpan(0, maxBatchSize),
+                ReadOnlySpan<byte>.Empty,
+                ReadOnlySpan<byte>.Empty,
+                Span<byte>.Empty,
+                Span<byte>.Empty);
+            if (count == 0)
+                return 0;
+
+            var acked = false;
+            var view = new MessageBatchView(rented.AsSpan(0, count), ref acked);
+            handler(view);
+            if (acked)
+                Store.DeleteIncomingByQueue(queueName, rented.AsSpan(0, count));
+            return count;
+        }
+        finally
+        {
+            ArrayPool<Message>.Shared.Return(rented, clearArray: true);
+        }
+    }
+
+    /// <summary>
+    /// Continuously processes batches of messages from <paramref name="queueName"/> with zero-copy
+    /// direct mmap views (<see cref="MessageBatchView"/>). Each batch callback runs synchronously
+    /// on a single thread while the LMDB MVCC read snapshot is open; the read transaction is guaranteed
+    /// closed before acknowledging or awaiting new messages so no LMDB transaction ever crosses thread
+    /// or await boundaries.
+    /// Return <c>true</c> from <paramref name="handler"/> to continue processing, or <c>false</c> to stop.
+    /// </summary>
+    public async Task ProcessBatchesAsync(
+        string queueName,
+        MessageBatchContinueHandler handler,
+        int maxBatchSize = 512,
+        int pollIntervalInMilliseconds = 200,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxBatchSize, 1);
+
+        using var linkedSource = cancellationToken != CancellationToken.None
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _cancelOnDispose.Token)
+            : null;
+        var effectiveToken = linkedSource?.Token ?? _cancelOnDispose.Token;
+
+        var lmdbStore = Store as LmdbMessageStore;
+        var pollInterval = TimeSpan.FromMilliseconds(pollIntervalInMilliseconds);
+        var signal = GetOrCreateIncomingSignal(queueName);
+        var prevFirstKey = new byte[16];
+        var prevLastKey = new byte[16];
+        var nextFirstKey = new byte[16];
+        var nextLastKey = new byte[16];
+        var hasPrevBatch = false;
+        var observedEpoch = Volatile.Read(ref _outOfOrderEpoch);
+        Message[]? fallbackBuffer = lmdbStore is null ? ArrayPool<Message>.Shared.Rent(maxBatchSize) : null;
+
+        _logger.QueueStartReceiving(queueName);
+
+        try
+        {
+            while (!effectiveToken.IsCancellationRequested)
+            {
+                signal.Reset();
+
+                var currentEpoch = Volatile.Read(ref _outOfOrderEpoch);
+                if (currentEpoch != observedEpoch)
+                {
+                    hasPrevBatch = false;
+                    observedEpoch = currentEpoch;
+                }
+
+                int processedCount;
+                bool hasMore;
+                bool keepRunning;
+
+                if (lmdbStore is not null)
+                {
+                    processedCount = lmdbStore.TryProcessIncomingBatch(
+                        queueName,
+                        handler,
+                        maxBatchSize,
+                        hasPrevBatch ? prevFirstKey : ReadOnlySpan<byte>.Empty,
+                        hasPrevBatch ? prevLastKey : ReadOnlySpan<byte>.Empty,
+                        nextFirstKey,
+                        nextLastKey,
+                        out hasMore,
+                        out keepRunning);
+                }
+                else
+                {
+                    processedCount = Store.ReadIncomingBatch(
+                        queueName,
+                        fallbackBuffer.AsSpan(0, maxBatchSize),
+                        hasPrevBatch ? prevFirstKey : ReadOnlySpan<byte>.Empty,
+                        hasPrevBatch ? prevLastKey : ReadOnlySpan<byte>.Empty,
+                        nextFirstKey,
+                        nextLastKey);
+                    hasMore = processedCount == maxBatchSize;
+                    keepRunning = true;
+                    if (processedCount > 0)
+                    {
+                        var acked = false;
+                        var view = new MessageBatchView(fallbackBuffer.AsSpan(0, processedCount), ref acked);
+                        keepRunning = handler(view);
+                        if (acked)
+                            Store.DeleteIncomingByQueue(queueName, fallbackBuffer.AsSpan(0, processedCount));
+                    }
+                }
+
+                if (!keepRunning)
+                    return;
+
+                if (processedCount > 0)
+                {
+                    Buffer.BlockCopy(nextFirstKey, 0, prevFirstKey, 0, 16);
+                    Buffer.BlockCopy(nextLastKey, 0, prevLastKey, 0, 16);
+                    hasPrevBatch = true;
+
+                    if (hasMore || processedCount == maxBatchSize)
+                        continue;
+                }
+
+                try
+                {
+                    await signal.WaitAsync(pollInterval, effectiveToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+            }
+        }
+        finally
+        {
+            if (fallbackBuffer is not null)
+                ArrayPool<Message>.Shared.Return(fallbackBuffer, clearArray: true);
         }
     }
 

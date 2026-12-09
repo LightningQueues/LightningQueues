@@ -29,6 +29,58 @@ public static class MessageFormatV2
 {
     public const int HeaderSize = 72;
 
+    /// <summary>
+    /// Header size of a V2 chunked storage batch record:
+    /// [0..3]  int32 BatchRecordMagic (negative sentinel 0x8002514C; single V2 messages always have TotalLength >= 72)
+    /// [4..7]  int32 MessageCount
+    /// [8..11] int32 PayloadBytes (concatenated raw V2 messages starting at offset 12, identical to V2 wire frame payload)
+    /// </summary>
+    public const int BatchRecordHeaderSize = 12;
+    public const int BatchRecordMagic = unchecked((int)0x8002514C);
+    public const int BatchOffsetMessageCount = 4;
+    public const int BatchOffsetPayloadBytes = 8;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool IsBatchRecord(ReadOnlySpan<byte> rawRecord)
+        => rawRecord.Length >= BatchRecordHeaderSize
+           && (BitConverter.IsLittleEndian
+               ? Unsafe.ReadUnaligned<int>(ref MemoryMarshal.GetReference(rawRecord))
+               : BinaryPrimitives.ReadInt32LittleEndian(rawRecord)) == BatchRecordMagic;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void WriteBatchRecordHeader(Span<byte> destination, int messageCount, int payloadBytes)
+    {
+        if (BitConverter.IsLittleEndian)
+        {
+            ref var dst = ref MemoryMarshal.GetReference(destination);
+            Unsafe.WriteUnaligned(ref dst, BatchRecordMagic);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, BatchOffsetMessageCount), messageCount);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, BatchOffsetPayloadBytes), payloadBytes);
+        }
+        else
+        {
+            BinaryPrimitives.WriteInt32LittleEndian(destination, BatchRecordMagic);
+            BinaryPrimitives.WriteInt32LittleEndian(destination.Slice(BatchOffsetMessageCount), messageCount);
+            BinaryPrimitives.WriteInt32LittleEndian(destination.Slice(BatchOffsetPayloadBytes), payloadBytes);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void ReadBatchRecordHeader(ReadOnlySpan<byte> rawRecord, out int messageCount, out int payloadBytes)
+    {
+        if (BitConverter.IsLittleEndian)
+        {
+            ref var src = ref MemoryMarshal.GetReference(rawRecord);
+            messageCount = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref src, BatchOffsetMessageCount));
+            payloadBytes = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref src, BatchOffsetPayloadBytes));
+        }
+        else
+        {
+            messageCount = BinaryPrimitives.ReadInt32LittleEndian(rawRecord.Slice(BatchOffsetMessageCount));
+            payloadBytes = BinaryPrimitives.ReadInt32LittleEndian(rawRecord.Slice(BatchOffsetPayloadBytes));
+        }
+    }
+
     public const int OffsetTotalLength = 0;
     public const int OffsetSourceInstanceId = 4;
     public const int OffsetMessageIdentifier = 20;

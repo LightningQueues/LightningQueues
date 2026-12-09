@@ -134,7 +134,7 @@ public sealed class ReceivingProtocol(
                     }
 
                     var firstQueueOffset = payloadOffset + MessageFormatV2.HeaderSize;
-                    frames[0] = new RawV2FrameSlice(readBuf, payloadOffset, payloadBytes, messageCount);
+                    frames[0] = new RawV2FrameSlice(readBuf, payloadOffset, payloadBytes, messageCount, allSameQueue);
                     seqIds[0] = seqId;
                     consumed += totalNeeded;
                     var frameCount = 1;
@@ -168,7 +168,7 @@ public sealed class ReceivingProtocol(
                         }
 
                         var nextSeqId = BinaryPrimitives.ReadInt32LittleEndian(readBuf.AsSpan(consumed + ConstantsV2.OffsetSequenceId));
-                        frames[frameCount] = new RawV2FrameSlice(readBuf, nextPayloadOffset, nextPayloadBytes, nextMessageCount);
+                        frames[frameCount] = new RawV2FrameSlice(readBuf, nextPayloadOffset, nextPayloadBytes, nextMessageCount, nextSameQueue);
                         seqIds[frameCount] = nextSeqId;
                         consumed += nextTotalNeeded;
                         frameCount++;

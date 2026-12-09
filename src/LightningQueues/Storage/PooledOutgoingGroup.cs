@@ -34,6 +34,7 @@ public sealed class PooledOutgoingGroup : IDisposable
 
     public int HeaderOffset { get; private set; }
     public int MessageCount { get; private set; }
+    public int StorageKeyCount { get; private set; }
     public int PayloadBytes { get; private set; }
     public int TotalFrameBytes => HeaderOffset + PayloadBytes;
     public int DestinationUtf8Length { get; private set; }
@@ -43,8 +44,8 @@ public sealed class PooledOutgoingGroup : IDisposable
     public byte[] FrameBuffer => _frameBuffer ?? throw new ObjectDisposedException(nameof(PooledOutgoingGroup));
     public ReadOnlySpan<byte> DestinationUtf8 => _destinationUtf8.AsSpan(0, DestinationUtf8Length);
     public ReadOnlySpan<byte> QueueUtf8 => _queueUtf8.AsSpan(0, QueueUtf8Length);
-    public ReadOnlySpan<byte> FlatMessageIds => _flatMessageIds.AsSpan(0, MessageCount * 16);
-    public ReadOnlyMemory<byte> FlatMessageIdsMemory => new(_flatMessageIds!, 0, MessageCount * 16);
+    public ReadOnlySpan<byte> FlatMessageIds => _flatMessageIds.AsSpan(0, StorageKeyCount * 16);
+    public ReadOnlyMemory<byte> FlatMessageIdsMemory => new(_flatMessageIds!, 0, StorageKeyCount * 16);
 
     public static PooledOutgoingGroup Rent(
         ReadOnlySpan<byte> destinationUtf8,
@@ -89,6 +90,7 @@ public sealed class PooledOutgoingGroup : IDisposable
         _disposed = false;
         HeaderOffset = headerOffset;
         MessageCount = 0;
+        StorageKeyCount = 0;
         PayloadBytes = 0;
         OutgoingWriteGeneration = -1;
         DestinationUtf8Length = destinationUtf8.Length;
@@ -133,7 +135,7 @@ public sealed class PooledOutgoingGroup : IDisposable
             PayloadBytes += msgLen;
         }
 
-        var idPos = MessageCount * 16;
+        var idPos = StorageKeyCount * 16;
         var idBuf = _flatMessageIds!;
         if (idPos + 16 > idBuf.Length)
         {
@@ -146,6 +148,48 @@ public sealed class PooledOutgoingGroup : IDisposable
             16u);
 
         MessageCount++;
+        StorageKeyCount++;
+    }
+
+    /// <summary>
+    /// Appends an entire pre-serialized V2 batch chunk in ONE memory copy and records its single
+    /// 16-byte LMDB storage key for O(1) ack deletion.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void AppendRawBatch(ReadOnlySpan<byte> storageKey16, ReadOnlySpan<byte> rawBatchPayload, int messageCount)
+    {
+        var writePos = HeaderOffset + PayloadBytes;
+        var payloadLen = rawBatchPayload.Length;
+        var needed = writePos + payloadLen;
+        var frameBuf = _frameBuffer!;
+        if (needed > frameBuf.Length)
+        {
+            frameBuf = GrowFrameBuffer(frameBuf, writePos, needed);
+        }
+
+        if (payloadLen > 0)
+        {
+            Unsafe.CopyBlockUnaligned(
+                ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(frameBuf), writePos),
+                ref MemoryMarshal.GetReference(rawBatchPayload),
+                (uint)payloadLen);
+            PayloadBytes += payloadLen;
+        }
+
+        var idPos = StorageKeyCount * 16;
+        var idBuf = _flatMessageIds!;
+        if (idPos + 16 > idBuf.Length)
+        {
+            idBuf = GrowIdBuffer(idBuf, idPos);
+        }
+
+        Unsafe.CopyBlockUnaligned(
+            ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(idBuf), idPos),
+            ref MemoryMarshal.GetReference(storageKey16),
+            16u);
+
+        MessageCount += messageCount;
+        StorageKeyCount++;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -231,6 +275,7 @@ public sealed class PooledOutgoingGroup : IDisposable
             && Volatile.Read(ref _poolCount) < MaxPooledInstances)
         {
             MessageCount = 0;
+            StorageKeyCount = 0;
             PayloadBytes = 0;
             _pool.Enqueue(this);
             Interlocked.Increment(ref _poolCount);

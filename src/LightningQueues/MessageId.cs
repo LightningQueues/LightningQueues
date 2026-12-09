@@ -18,10 +18,12 @@ namespace LightningQueues;
 public readonly record struct MessageId
 {
     private const int CounterBlockSize = 64;
+    private const int CounterBits = 17; // 0..65536 (65536 = exhausted)
+    private const long CounterMask = (1L << CounterBits) - 1;
     private static readonly Guid InstanceId = GenerateGuidComb();
     private static readonly long BaseDateTicks = new DateTime(1900, 1, 1).Ticks;
-    private static long _lastTimestamp;
-    private static int _counter;
+    // Atomic packed state: [timestamp (43 bits: days<<27 | msecs) << 17] | [nextGlobalCounter (17 bits)]
+    private static long _tsAndCounter;
 
     // Thread-local reserved counter slice eliminates cross-core Interlocked cache-line bouncing
     // under multi-producer load while keeping wall-clock timestamps accurate and per-thread keys strictly ascending.
@@ -84,7 +86,7 @@ public readonly record struct MessageId
         var nowTicks = DateTime.UtcNow.Ticks;
         var days = (ushort)((nowTicks - BaseDateTicks) / TimeSpan.TicksPerDay);
         var msecs = (uint)((nowTicks % TimeSpan.TicksPerDay) / TimeSpan.TicksPerMillisecond);
-        var timestamp = ((long)days << 32) | msecs;
+        var timestamp = ((long)days << 27) | msecs;
 
         int counter;
         if (timestamp == _tlsTimestamp && _tlsNextCounter < _tlsCounterLimit)
@@ -114,39 +116,44 @@ public readonly record struct MessageId
     {
         while (true)
         {
-            var lastTs = Volatile.Read(ref _lastTimestamp);
+            var current = Volatile.Read(ref _tsAndCounter);
+            var lastTs = current >> CounterBits;
+            var currentCounter = (int)(current & CounterMask);
+
             if (timestamp > lastTs)
             {
-                if (Interlocked.CompareExchange(ref _lastTimestamp, timestamp, lastTs) == lastTs)
+                var next = (timestamp << CounterBits) | CounterBlockSize;
+                if (Interlocked.CompareExchange(ref _tsAndCounter, next, current) == current)
                 {
-                    Interlocked.Exchange(ref _counter, CounterBlockSize);
                     _tlsTimestamp = timestamp;
                     _tlsNextCounter = 1;
                     _tlsCounterLimit = CounterBlockSize;
                     return 0;
                 }
             }
-            else
+            else if (currentCounter <= ushort.MaxValue)
             {
-                var blockEnd = Interlocked.Add(ref _counter, CounterBlockSize);
-                var blockStart = blockEnd - CounterBlockSize;
-                if (blockStart <= ushort.MaxValue)
+                var blockEnd = Math.Min(currentCounter + CounterBlockSize, ushort.MaxValue + 1);
+                var next = (lastTs << CounterBits) | (long)blockEnd;
+                if (Interlocked.CompareExchange(ref _tsAndCounter, next, current) == current)
                 {
                     // Use the global monotonic timestamp in case of minor clock skew
                     timestamp = lastTs;
-                    days = (ushort)(lastTs >> 32);
-                    msecs = (uint)lastTs;
+                    days = (ushort)(lastTs >> 27);
+                    msecs = (uint)(lastTs & ((1L << 27) - 1));
                     _tlsTimestamp = lastTs;
-                    _tlsNextCounter = blockStart + 1;
-                    _tlsCounterLimit = Math.Min(blockEnd, ushort.MaxValue + 1);
-                    return blockStart;
+                    _tlsNextCounter = currentCounter + 1;
+                    _tlsCounterLimit = blockEnd;
+                    return currentCounter;
                 }
-
+            }
+            else
+            {
                 Thread.SpinWait(1);
                 var nowTicks = DateTime.UtcNow.Ticks;
                 days = (ushort)((nowTicks - BaseDateTicks) / TimeSpan.TicksPerDay);
                 msecs = (uint)((nowTicks % TimeSpan.TicksPerDay) / TimeSpan.TicksPerMillisecond);
-                timestamp = ((long)days << 32) | msecs;
+                timestamp = ((long)days << 27) | msecs;
             }
         }
     }

@@ -11,6 +11,10 @@ namespace LightningQueues.Tests;
 
 public class ConcurrencyAndBatchReceiveTests : TestBase
 {
+    private Queue NewQueue(string queueName) => new QueueConfiguration()
+        .WithDefaultsForTest(Console)
+        .BuildAndStartQueue(queueName);
+
     public async Task commit_changes_inside_receive_loop_does_not_throw_lock_recursion()
     {
         await QueueScenario(async (queue, token) =>
@@ -401,5 +405,216 @@ public class ConcurrencyAndBatchReceiveTests : TestBase
                 allUnique.Add(g).ShouldBeTrue();
 
         allUnique.Count.ShouldBe(threads * perThread);
+    }
+
+    public async Task chunked_v2_storage_supports_get_move_partial_delete_and_small_batch_split()
+    {
+        using var sender = NewQueue("sender");
+        using var receiver = NewQueue("receiver");
+        receiver.CreateQueue("moved");
+
+        const int total = 600;
+        var messages = Enumerable.Range(0, total)
+            .Select(i => Message.Create(
+                data: BitConverter.GetBytes(i),
+                queue: "receiver",
+                destinationUri: $"lq.tcp://localhost:{receiver.Endpoint.Port}"))
+            .ToArray();
+
+        sender.Send(messages.AsSpan());
+
+        // Wait until all 600 messages arrive on receiver (stored as V2 batch chunks)
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (receiver.Store.PersistedIncoming("receiver").Count() < total && DateTime.UtcNow < deadline)
+            await Task.Delay(20);
+
+        receiver.Store.PersistedIncoming("receiver").Count().ShouldBe(total);
+
+        // 1. Point lookup (GetMessage) on first, interior, and last message inside chunks
+        var firstLookup = receiver.Store.GetMessage("receiver", messages[0].Id);
+        firstLookup.ShouldNotBeNull();
+        BitConverter.ToInt32(firstLookup.Value.Data.Span).ShouldBe(0);
+
+        var midLookup = receiver.Store.GetMessage("receiver", messages[250].Id);
+        midLookup.ShouldNotBeNull();
+        BitConverter.ToInt32(midLookup.Value.Data.Span).ShouldBe(250);
+
+        var lastLookup = receiver.Store.GetMessage("receiver", messages[total - 1].Id);
+        lastLookup.ShouldNotBeNull();
+        BitConverter.ToInt32(lastLookup.Value.Data.Span).ShouldBe(total - 1);
+
+        // 2. MoveToQueue on first message of chunk and an interior message without losing siblings
+        receiver.MoveToQueue("moved", messages[0]);
+        receiver.MoveToQueue("moved", messages[250]);
+        receiver.Store.PersistedIncoming("moved").Count().ShouldBe(2);
+        receiver.Store.PersistedIncoming("receiver").Count().ShouldBe(total - 2);
+
+        // 3. ReceiveBatch with maxBatchSize smaller than 512-msg chunk triggers lazy split cleanly,
+        //    and partial acknowledgement deletes ONLY the explicitly acked items!
+        using var partialCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await foreach (var batch in receiver.ReceiveBatch("receiver", maxBatchSize: 64, pollIntervalInMilliseconds: 20, cancellationToken: partialCts.Token))
+        {
+            batch.Count.ShouldBe(64);
+            batch.SuccessfullyReceived(0);
+            batch.SuccessfullyReceived(5);
+            batch.CommitChanges();
+            break;
+        }
+        receiver.Store.PersistedIncoming("receiver").Count().ShouldBe(total - 4);
+
+        // 4. Drain all remaining 596 messages via single-message Receive() (verifies split-on-demand + individual ack)
+        var seen = new HashSet<int>();
+        using var drainCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await foreach (var ctx in receiver.Receive("receiver", pollIntervalInMilliseconds: 20, cancellationToken: drainCts.Token))
+        {
+            seen.Add(BitConverter.ToInt32(ctx.Message.Data.Span)).ShouldBeTrue();
+            ctx.QueueContext.SuccessfullyReceived();
+            ctx.QueueContext.CommitChanges();
+            if (seen.Count == total - 4)
+                break;
+        }
+
+        seen.Count.ShouldBe(total - 4);
+        receiver.Store.PersistedIncoming("receiver").Any().ShouldBeFalse();
+        sender.Store.PersistedOutgoing().Any().ShouldBeFalse();
+    }
+
+    public void chunked_v2_outgoing_failed_to_send_splits_and_removes_expired_or_exhausted()
+    {
+        var serializer = new V2MessageSerializer();
+        using var env = LightningEnvironment();
+        using var store = new LmdbMessageStore(env, serializer);
+
+        var messages = Enumerable.Range(0, 10)
+            .Select(i => Message.Create(
+                data: BitConverter.GetBytes(i),
+                queue: "r",
+                destinationUri: "lq.tcp://127.0.0.1:5050",
+                maxAttempts: 2))
+            .ToArray();
+
+        store.StoreOutgoing(messages.AsSpan());
+        store.PersistedOutgoing().Count().ShouldBe(10);
+
+        // Fail the chunk's first message (index 0) and an interior message (index 5) past MaxAttempts
+        var exhausted0 = messages[0].WithSentAttempts(2);
+        var exhausted5 = messages[5].WithSentAttempts(2);
+        store.FailedToSend(messages: [exhausted0, exhausted5]);
+
+        var remaining = store.PersistedOutgoing().Select(m => BitConverter.ToInt32(m.Data.Span)).OrderBy(x => x).ToArray();
+        remaining.ShouldBe([1, 2, 3, 4, 6, 7, 8, 9]);
+    }
+
+    public async Task zero_copy_try_process_batch_and_process_batches_async_verify_data_and_ack()
+    {
+        using var sender = NewQueue("sender");
+        using var receiver = NewQueue("receiver");
+
+        const int total = 2000;
+        var messages = Enumerable.Range(0, total)
+            .Select(i => Message.Create(
+                data: BitConverter.GetBytes(i),
+                queue: "receiver",
+                destinationUri: $"lq.tcp://localhost:{receiver.Endpoint.Port}"))
+            .ToArray();
+
+        sender.Send(messages.AsSpan());
+
+        // Wait for at least one batch to arrive, inspect with TryProcessBatch WITHOUT acking first
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        var inspectedCount = 0;
+        Message? materializedSample = null;
+        while (inspectedCount == 0 && DateTime.UtcNow < deadline)
+        {
+            inspectedCount = receiver.TryProcessBatch("receiver", batch =>
+            {
+                batch.Count.ShouldBeGreaterThan(0);
+                var first = batch[0];
+                System.Text.Encoding.UTF8.GetString(first.QueueUtf8).ShouldBe("receiver");
+                first.DataLength.ShouldBe(4);
+                materializedSample = first.ToMessage();
+                // Intentionally do NOT call SuccessfullyReceivedAll()
+            }, maxBatchSize: 256);
+
+            if (inspectedCount == 0)
+                await Task.Delay(15);
+        }
+
+        inspectedCount.ShouldBeGreaterThan(0);
+        materializedSample.ShouldNotBeNull();
+
+        // Now consume all 2,000 messages via ProcessBatchesAsync with zero-copy MessageBatchView
+        var receivedValues = new HashSet<int>(total);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await receiver.ProcessBatchesAsync("receiver", batch =>
+        {
+            for (var i = 0; i < batch.Count; i++)
+            {
+                var view = batch[i];
+                var val = BitConverter.ToInt32(view.Data);
+                receivedValues.Add(val);
+            }
+            batch.SuccessfullyReceivedAll();
+            return receivedValues.Count < total;
+        }, maxBatchSize: 512, pollIntervalInMilliseconds: 10, cancellationToken: cts.Token);
+
+        receivedValues.Count.ShouldBe(total);
+        receiver.Store.PersistedIncoming("receiver").Any().ShouldBeFalse();
+        sender.Store.PersistedOutgoing().Any().ShouldBeFalse();
+    }
+
+    public async Task pipelined_multi_destination_fan_out_delivers_all_messages_concurrently()
+    {
+        using var sender = NewQueue("sender");
+        using var r0 = NewQueue("receiver");
+        using var r1 = NewQueue("receiver");
+        using var r2 = NewQueue("receiver");
+        using var r3 = NewQueue("receiver");
+        var receivers = new[] { r0, r1, r2, r3 };
+
+        const int perReceiver = 1500;
+        const int burst = 250;
+        var destUris = receivers.Select(r => $"lq.tcp://localhost:{r.Endpoint.Port}").ToArray();
+
+        // Interleave 250-message bursts across all 4 destinations so outgoing queue contains mixed routes
+        for (var round = 0; round < perReceiver / burst; round++)
+        {
+            for (var d = 0; d < receivers.Length; d++)
+            {
+                var batch = new Message[burst];
+                for (var i = 0; i < burst; i++)
+                {
+                    var seq = round * burst + i;
+                    batch[i] = Message.Create(
+                        data: BitConverter.GetBytes(d * 100_000 + seq),
+                        queue: "receiver",
+                        destinationUri: destUris[d]);
+                }
+                sender.Send(batch.AsSpan());
+            }
+        }
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var receiveTasks = receivers.Select((rec, d) => Task.Run(async () =>
+        {
+            var seen = new HashSet<int>(perReceiver);
+            await rec.ProcessBatchesAsync("receiver", batch =>
+            {
+                for (var i = 0; i < batch.Count; i++)
+                    seen.Add(BitConverter.ToInt32(batch[i].Data));
+                batch.SuccessfullyReceivedAll();
+                return seen.Count < perReceiver;
+            }, maxBatchSize: 512, pollIntervalInMilliseconds: 10, cancellationToken: cts.Token);
+            seen.Count.ShouldBe(perReceiver);
+            seen.All(v => v / 100_000 == d).ShouldBeTrue();
+        }, cts.Token)).ToArray();
+
+        await Task.WhenAll(receiveTasks);
+
+        // Verify outgoing store drained completely
+        var drainDeadline = DateTime.UtcNow.AddSeconds(5);
+        while (sender.Store.PersistedOutgoing().Any() && DateTime.UtcNow < drainDeadline)
+            await Task.Delay(20);
+        sender.Store.PersistedOutgoing().Any().ShouldBeFalse();
     }
 }
