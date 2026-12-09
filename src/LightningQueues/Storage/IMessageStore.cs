@@ -81,6 +81,29 @@ public interface IMessageStore : IDisposable
     }
 
     /// <summary>
+    /// Stores one or more validated raw V2 wire frames directly in a single write transaction
+    /// without allocating intermediate RawMessageInfo buffers.
+    /// </summary>
+    void StoreRawIncomingV2Frames(ReadOnlySpan<RawV2FrameSlice> frames, IMessageSerializer serializer)
+    {
+        for (var f = 0; f < frames.Length; f++)
+        {
+            var frame = frames[f];
+            var rented = System.Buffers.ArrayPool<RawMessageInfo>.Shared.Rent(frame.MessageCount);
+            try
+            {
+                var split = Serialization.V2.MessageFormatV2.SplitRawMessages(
+                    frame.Buffer, frame.Offset, frame.Length, frame.MessageCount, rented);
+                StoreRawIncoming(rented, split, serializer);
+            }
+            finally
+            {
+                System.Buffers.ArrayPool<RawMessageInfo>.Shared.Return(rented, clearArray: true);
+            }
+        }
+    }
+
+    /// <summary>
     /// Deletes incoming messages from the message store.
     /// </summary>
     /// <param name="messages">The messages to delete.</param>
@@ -113,6 +136,21 @@ public interface IMessageStore : IDisposable
     /// received messages that have not yet been processed.
     /// </remarks>
     IEnumerable<Message> PersistedIncoming(string queueName);
+
+    /// <summary>
+    /// Reads up to <paramref name="destination"/>.Length persisted incoming messages into a caller-owned span,
+    /// slicing message payloads into a caller-managed reusable <paramref name="pooledPayloadSlab"/> rented from
+    /// <see cref="System.Buffers.ArrayPool{T}"/> for zero-allocation batch consumption.
+    /// </summary>
+    int ReadIncomingBatch(
+        string queueName,
+        Span<Message> destination,
+        ReadOnlySpan<byte> previousFirstKey,
+        ReadOnlySpan<byte> previousLastKey,
+        Span<byte> firstKeyBuffer,
+        Span<byte> lastKeyBuffer,
+        ref byte[]? pooledPayloadSlab)
+        => ReadIncomingBatch(queueName, destination, previousFirstKey, previousLastKey, firstKeyBuffer, lastKeyBuffer);
 
     /// <summary>
     /// Reads up to <paramref name="destination"/>.Length persisted incoming messages directly into a caller-owned span
@@ -324,6 +362,39 @@ public interface IMessageStore : IDisposable
             list.Add(flatMessageIds.Slice(i * 16, 16).ToArray());
         }
         SuccessfullySentByIds(list);
+    }
+
+    /// <summary>
+    /// Marks multiple batches of messages as successfully sent in a single storage write transaction.
+    /// Each entry in <paramref name="flatIdBatches"/> is a contiguous slice of 16-byte MessageIds.
+    /// </summary>
+    void SuccessfullySentByFlatIdBatches(ReadOnlySpan<ReadOnlyMemory<byte>> flatIdBatches)
+    {
+        for (var i = 0; i < flatIdBatches.Length; i++)
+        {
+            var span = flatIdBatches[i].Span;
+            if (span.Length >= 16)
+                SuccessfullySentByFlatIds(span, span.Length / 16);
+        }
+    }
+
+    /// <summary>
+    /// Reads up to <paramref name="maxMessages"/> (and <paramref name="maxBytes"/>) outgoing messages
+    /// grouped by (DestinationUri, Queue) directly into pooled contiguous frame buffers,
+    /// and sets <paramref name="hasMore"/> to true if additional outgoing messages remain in storage.
+    /// </summary>
+    int ReadOutgoingGroups(
+        List<PooledOutgoingGroup> groups,
+        int maxMessages,
+        int maxBytes,
+        int frameHeaderOffset,
+        ReadOnlySpan<byte> afterKey,
+        Span<byte> lastKeyBuffer,
+        out bool hasMore)
+    {
+        var count = ReadOutgoingGroups(groups, maxMessages, maxBytes, frameHeaderOffset, afterKey, lastKeyBuffer);
+        hasMore = count >= maxMessages;
+        return count;
     }
 
     /// <summary>

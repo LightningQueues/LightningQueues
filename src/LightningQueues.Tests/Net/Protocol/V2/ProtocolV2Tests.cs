@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -7,7 +8,9 @@ using System.Threading;
 using System.Threading.Tasks;
 using LightningQueues.Net.Protocol.V2;
 using LightningQueues.Net.Security;
+using LightningQueues.Serialization;
 using LightningQueues.Serialization.V2;
+using LightningQueues.Storage;
 using LightningQueues.Storage.LMDB;
 using Shouldly;
 
@@ -143,5 +146,124 @@ public class ProtocolV2Tests : TestBase
         }
 
         receivedCount.ShouldBe(count);
+    }
+
+    public async Task coalesced_multi_frame_v2_with_missing_queue_returns_exact_per_frame_acks()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var serializer = new V2MessageSerializer();
+        using var env = LightningEnvironment();
+        using var store = new LmdbMessageStore(env, serializer);
+        store.CreateQueue("valid");
+
+        var protocol = new ReceivingProtocol(store, NoSecurity.Instance, serializer, new Uri("lq.tcp://localhost"), new Logging.RecordingLogger(Console));
+
+        // Build 3 V2 frames concatenated into a single stream buffer so ReceivingProtocol coalesces all 3 in one read:
+        // Frame 1 (seq=10): valid queue -> StatusReceived
+        // Frame 2 (seq=11): missing queue -> StatusQueueDoesNotExist
+        // Frame 3 (seq=12): valid queue -> StatusReceived
+        var msg1 = Message.Create(data: [1, 2, 3], queue: "valid", destinationUri: "lq.tcp://localhost:5000");
+        var msg2 = Message.Create(data: [4, 5, 6], queue: "does_not_exist", destinationUri: "lq.tcp://localhost:5000");
+        var msg3 = Message.Create(data: [7, 8, 9], queue: "valid", destinationUri: "lq.tcp://localhost:5000");
+
+        static byte[] BuildFrame(int seqId, V2MessageSerializer s, Message m)
+        {
+            var payload = s.AsSpan(m).ToArray();
+            var frame = new byte[ConstantsV2.FrameHeaderSize + payload.Length];
+            BinaryPrimitives.WriteUInt16LittleEndian(frame.AsSpan(ConstantsV2.OffsetMagic), ConstantsV2.FrameMagic);
+            BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(ConstantsV2.OffsetSequenceId), seqId);
+            BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(ConstantsV2.OffsetPayloadBytes), payload.Length);
+            BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(ConstantsV2.OffsetMessageCount), 1);
+            payload.CopyTo(frame.AsSpan(ConstantsV2.FrameHeaderSize));
+            return frame;
+        }
+
+        var f1 = BuildFrame(10, serializer, msg1);
+        var f2 = BuildFrame(11, serializer, msg2);
+        var f3 = BuildFrame(12, serializer, msg3);
+        var combined = new byte[f1.Length + f2.Length + f3.Length];
+        f1.CopyTo(combined, 0);
+        f2.CopyTo(combined, f1.Length);
+        f3.CopyTo(combined, f1.Length + f2.Length);
+
+        var acksOut = new MemoryStream();
+        using var duplex = new DuplexMemoryStream(new MemoryStream(combined), acksOut);
+        var notified = new List<string>();
+
+        await protocol.ReceiveConnectionAsync(duplex, receivedChannel: null, q => notified.Add(q), cts.Token);
+
+        var ackBytes = acksOut.ToArray();
+        ackBytes.Length.ShouldBe(ConstantsV2.AckFrameSize * 3);
+
+        BinaryPrimitives.ReadInt32LittleEndian(ackBytes.AsSpan(0)).ShouldBe(10);
+        ackBytes[4].ShouldBe(ConstantsV2.StatusReceived);
+
+        BinaryPrimitives.ReadInt32LittleEndian(ackBytes.AsSpan(5)).ShouldBe(11);
+        ackBytes[9].ShouldBe(ConstantsV2.StatusQueueDoesNotExist);
+
+        BinaryPrimitives.ReadInt32LittleEndian(ackBytes.AsSpan(10)).ShouldBe(12);
+        ackBytes[14].ShouldBe(ConstantsV2.StatusReceived);
+
+        var stored = store.PersistedIncoming("valid").ToList();
+        stored.Count.ShouldBe(2);
+        stored.Select(m => m.Id.MessageIdentifier).ShouldContain(msg1.Id.MessageIdentifier);
+        stored.Select(m => m.Id.MessageIdentifier).ShouldContain(msg3.Id.MessageIdentifier);
+        notified.ShouldAllBe(q => q == "valid");
+    }
+
+    public void pooled_outgoing_group_reuse_and_deserialize_v1_and_v2()
+    {
+        var v2 = new V2MessageSerializer();
+        var v1 = new MessageSerializer();
+        var msgA = Message.Create(data: [10, 20, 30], queue: "q1", destinationUri: "lq.tcp://127.0.0.1:5050");
+        var msgB = Message.Create(data: [40, 50, 60, 70], queue: "q1", destinationUri: "lq.tcp://127.0.0.1:5050");
+
+        // V2 path
+        using (var group = PooledOutgoingGroup.Rent("lq.tcp://127.0.0.1:5050"u8, "q1"u8, ConstantsV2.FrameHeaderSize))
+        {
+            var rawA = v2.AsSpan(msgA).ToArray();
+            var rawB = v2.AsSpan(msgB).ToArray();
+            group.AppendRawMessage(msgA.Id.MessageIdentifier.ToByteArray(), rawA);
+            group.AppendRawMessage(msgB.Id.MessageIdentifier.ToByteArray(), rawB);
+
+            var decoded = group.DeserializeMessages(v2);
+            decoded.Count.ShouldBe(2);
+            decoded[0].Id.ShouldBe(msgA.Id);
+            decoded[0].Data.ToArray().ShouldBe([10, 20, 30]);
+            decoded[1].Id.ShouldBe(msgB.Id);
+            decoded[1].Data.ToArray().ShouldBe([40, 50, 60, 70]);
+        }
+
+        // V1 path (also exercises reusing the pooled instance!)
+        using (var group = PooledOutgoingGroup.Rent("lq.tcp://127.0.0.1:5050"u8, "q1"u8, 8))
+        {
+            var rawA = v1.AsSpan(msgA).ToArray();
+            var rawB = v1.AsSpan(msgB).ToArray();
+            group.AppendRawMessage(msgA.Id.MessageIdentifier.ToByteArray(), rawA);
+            group.AppendRawMessage(msgB.Id.MessageIdentifier.ToByteArray(), rawB);
+
+            var decoded = group.DeserializeMessages(v1);
+            decoded.Count.ShouldBe(2);
+            decoded[0].Id.ShouldBe(msgA.Id);
+            decoded[0].Data.ToArray().ShouldBe([10, 20, 30]);
+            decoded[1].Id.ShouldBe(msgB.Id);
+            decoded[1].Data.ToArray().ShouldBe([40, 50, 60, 70]);
+        }
+    }
+
+    private sealed class DuplexMemoryStream(Stream input, Stream output) : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() => output.Flush();
+        public override int Read(byte[] buffer, int offset, int count) => input.Read(buffer, offset, count);
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) => input.ReadAsync(buffer, cancellationToken);
+        public override void Write(byte[] buffer, int offset, int count) => output.Write(buffer, offset, count);
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) => output.WriteAsync(buffer, cancellationToken);
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
     }
 }

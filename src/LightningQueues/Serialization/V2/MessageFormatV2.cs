@@ -1,6 +1,7 @@
 using System;
 using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace LightningQueues.Serialization.V2;
@@ -66,17 +67,36 @@ public static class MessageFormatV2
             return false;
         }
 
-        var flags = BinaryPrimitives.ReadUInt16LittleEndian(rawMessage.Slice(OffsetFlags));
-        if ((flags & VersionMask) != Version2)
+        ushort flags;
+        ushort queueLen;
+        ushort destLen;
+        if (BitConverter.IsLittleEndian)
         {
-            messageId = default;
-            queueUtf8 = default;
-            destinationUtf8 = default;
-            return false;
+            ref var src = ref MemoryMarshal.GetReference(rawMessage);
+            flags = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref src, OffsetFlags));
+            if ((flags & VersionMask) != Version2)
+            {
+                messageId = default;
+                queueUtf8 = default;
+                destinationUtf8 = default;
+                return false;
+            }
+            queueLen = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref src, OffsetQueueByteLen));
+            destLen = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref src, OffsetDestinationByteLen));
         }
-
-        var queueLen = BinaryPrimitives.ReadUInt16LittleEndian(rawMessage.Slice(OffsetQueueByteLen));
-        var destLen = BinaryPrimitives.ReadUInt16LittleEndian(rawMessage.Slice(OffsetDestinationByteLen));
+        else
+        {
+            flags = BinaryPrimitives.ReadUInt16LittleEndian(rawMessage.Slice(OffsetFlags));
+            if ((flags & VersionMask) != Version2)
+            {
+                messageId = default;
+                queueUtf8 = default;
+                destinationUtf8 = default;
+                return false;
+            }
+            queueLen = BinaryPrimitives.ReadUInt16LittleEndian(rawMessage.Slice(OffsetQueueByteLen));
+            destLen = BinaryPrimitives.ReadUInt16LittleEndian(rawMessage.Slice(OffsetDestinationByteLen));
+        }
         var routingEnd = HeaderSize + queueLen + destLen;
         if (routingEnd > rawMessage.Length)
         {
@@ -221,9 +241,13 @@ public static class MessageFormatV2
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int ReadDataLength(ReadOnlySpan<byte> rawMessage)
-        => rawMessage.Length >= HeaderSize
-            ? BinaryPrimitives.ReadInt32LittleEndian(rawMessage.Slice(OffsetDataLength))
-            : 0;
+    {
+        if (rawMessage.Length < HeaderSize)
+            return 0;
+        return BitConverter.IsLittleEndian
+            ? Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref MemoryMarshal.GetReference(rawMessage), OffsetDataLength))
+            : BinaryPrimitives.ReadInt32LittleEndian(rawMessage.Slice(OffsetDataLength));
+    }
 
     /// <summary>
     /// Reads SentAttempts in O(1) without deserializing the message.

@@ -197,7 +197,7 @@ public class Queue : IDisposable, IAsyncDisposable
                         if (effectiveToken.IsCancellationRequested)
                             yield break;
 
-                        yield return new MessageContext(batchBuffer[i], this);
+                        yield return new MessageContext(in batchBuffer[i], this);
                     }
 
                     if (readCount == receiveBatchSize)
@@ -225,15 +225,22 @@ public class Queue : IDisposable, IAsyncDisposable
     /// acknowledge an entire batch in a single LMDB write transaction for maximum throughput.
     /// Uses pooled Message[] buffers to avoid Large Object Heap allocations.
     /// </summary>
-    /// <remarks>
-    /// The yielded <see cref="MessageBatchContext"/> and its <see cref="MessageBatchContext.Messages"/>
-    /// buffer are reused across iterations of the async stream; process and commit each batch before
-    /// advancing to the next iteration (individual <see cref="Message"/> values can be copied out safely).
-    /// </remarks>
+    /// <param name="queueName">The name of the queue to receive messages from.</param>
+    /// <param name="maxBatchSize">Maximum number of messages per yielded batch.</param>
+    /// <param name="pollIntervalInMilliseconds">Fallback poll interval if no wake signal arrives.</param>
+    /// <param name="poolPayloads">
+    /// When <c>false</c> (default), message payloads live in GC-managed slabs so individual <see cref="Message"/>
+    /// values may safely outlive the current batch iteration.
+    /// When <c>true</c>, message payloads are sliced from a reusable <see cref="ArrayPool{T}"/> slab for
+    /// near-zero-allocation consumption; consumers must finish reading <see cref="Message.Data"/> before
+    /// advancing to the next batch.
+    /// </param>
+    /// <param name="cancellationToken">A token to cancel the receive operation.</param>
     public async IAsyncEnumerable<MessageBatchContext> ReceiveBatch(
         string queueName,
         int maxBatchSize = 256,
         int pollIntervalInMilliseconds = 200,
+        bool poolPayloads = false,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(maxBatchSize, 1);
@@ -247,6 +254,7 @@ public class Queue : IDisposable, IAsyncDisposable
         var signal = GetOrCreateIncomingSignal(queueName);
         var batchBuffer = ArrayPool<Message>.Shared.Rent(maxBatchSize);
         var batchContext = new MessageBatchContext(this, queueName, batchBuffer, 0);
+        byte[]? pooledPayloadSlab = null;
         var prevFirstKey = new byte[16];
         var prevLastKey = new byte[16];
         var nextFirstKey = new byte[16];
@@ -269,13 +277,22 @@ public class Queue : IDisposable, IAsyncDisposable
                     observedEpoch = currentEpoch;
                 }
 
-                var readCount = Store.ReadIncomingBatch(
-                    queueName,
-                    batchBuffer.AsSpan(0, maxBatchSize),
-                    hasPrevBatch ? prevFirstKey : ReadOnlySpan<byte>.Empty,
-                    hasPrevBatch ? prevLastKey : ReadOnlySpan<byte>.Empty,
-                    nextFirstKey,
-                    nextLastKey);
+                var readCount = poolPayloads
+                    ? Store.ReadIncomingBatch(
+                        queueName,
+                        batchBuffer.AsSpan(0, maxBatchSize),
+                        hasPrevBatch ? prevFirstKey : ReadOnlySpan<byte>.Empty,
+                        hasPrevBatch ? prevLastKey : ReadOnlySpan<byte>.Empty,
+                        nextFirstKey,
+                        nextLastKey,
+                        ref pooledPayloadSlab)
+                    : Store.ReadIncomingBatch(
+                        queueName,
+                        batchBuffer.AsSpan(0, maxBatchSize),
+                        hasPrevBatch ? prevFirstKey : ReadOnlySpan<byte>.Empty,
+                        hasPrevBatch ? prevLastKey : ReadOnlySpan<byte>.Empty,
+                        nextFirstKey,
+                        nextLastKey);
 
                 if (readCount > 0)
                 {
@@ -303,6 +320,8 @@ public class Queue : IDisposable, IAsyncDisposable
         finally
         {
             ArrayPool<Message>.Shared.Return(batchBuffer, clearArray: true);
+            if (pooledPayloadSlab is not null)
+                ArrayPool<byte>.Shared.Return(pooledPayloadSlab);
         }
     }
 

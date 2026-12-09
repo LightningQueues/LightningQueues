@@ -1,56 +1,108 @@
 using System;
 using System.Buffers;
+using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Threading;
 using LightningQueues.Serialization;
+using LightningQueues.Serialization.V2;
 
 namespace LightningQueues.Storage;
 
 /// <summary>
 /// Holds a pooled contiguous frame buffer of raw wire-format outgoing messages sharing the same
 /// (DestinationUri, Queue) routing pair, copied directly from LMDB mmap pages with zero per-message allocations.
-/// The first <see cref="HeaderOffset"/> bytes are reserved for the transport protocol frame header.
+/// Instances and their backing buffers are pooled across batches to eliminate steady-state
+/// ArrayPool resize/copy overhead and per-batch allocations.
 /// </summary>
 public sealed class PooledOutgoingGroup : IDisposable
 {
+    private const int MaxPooledInstances = 16;
+    private const int MaxRetainedFrameBytes = 2 * 1024 * 1024;
+    private const int MaxRetainedIdBytes = 256 * 1024;
+
+    private static readonly ConcurrentQueue<PooledOutgoingGroup> _pool = new();
+    private static int _poolCount;
+
     private byte[]? _frameBuffer;
     private byte[]? _flatMessageIds;
     private byte[]? _destinationUtf8;
     private byte[]? _queueUtf8;
-    private int[]? _messageOffsets;
+    private bool _disposed;
 
-    public int HeaderOffset { get; }
+    public int HeaderOffset { get; private set; }
     public int MessageCount { get; private set; }
     public int PayloadBytes { get; private set; }
     public int TotalFrameBytes => HeaderOffset + PayloadBytes;
-    public int DestinationUtf8Length { get; }
-    public int QueueUtf8Length { get; }
+    public int DestinationUtf8Length { get; private set; }
+    public int QueueUtf8Length { get; private set; }
 
     public byte[] FrameBuffer => _frameBuffer ?? throw new ObjectDisposedException(nameof(PooledOutgoingGroup));
     public ReadOnlySpan<byte> DestinationUtf8 => _destinationUtf8.AsSpan(0, DestinationUtf8Length);
     public ReadOnlySpan<byte> QueueUtf8 => _queueUtf8.AsSpan(0, QueueUtf8Length);
     public ReadOnlySpan<byte> FlatMessageIds => _flatMessageIds.AsSpan(0, MessageCount * 16);
+    public ReadOnlyMemory<byte> FlatMessageIdsMemory => new(_flatMessageIds!, 0, MessageCount * 16);
+
+    public static PooledOutgoingGroup Rent(
+        ReadOnlySpan<byte> destinationUtf8,
+        ReadOnlySpan<byte> queueUtf8,
+        int headerOffset,
+        int initialBufferCapacity = 65536,
+        int initialMessageCapacity = 512)
+    {
+        if (_pool.TryDequeue(out var reused))
+        {
+            Interlocked.Decrement(ref _poolCount);
+            reused.Reset(destinationUtf8, queueUtf8, headerOffset);
+            return reused;
+        }
+
+        return new PooledOutgoingGroup(destinationUtf8, queueUtf8, headerOffset, initialBufferCapacity, initialMessageCapacity);
+    }
 
     public PooledOutgoingGroup(
         ReadOnlySpan<byte> destinationUtf8,
         ReadOnlySpan<byte> queueUtf8,
         int headerOffset,
-        int initialBufferCapacity = 16384,
-        int initialMessageCapacity = 64)
+        int initialBufferCapacity = 65536,
+        int initialMessageCapacity = 512)
     {
         HeaderOffset = headerOffset;
         DestinationUtf8Length = destinationUtf8.Length;
         QueueUtf8Length = queueUtf8.Length;
 
-        _destinationUtf8 = ArrayPool<byte>.Shared.Rent(Math.Max(destinationUtf8.Length, 1));
+        _destinationUtf8 = ArrayPool<byte>.Shared.Rent(Math.Max(destinationUtf8.Length, 64));
         destinationUtf8.CopyTo(_destinationUtf8);
 
-        _queueUtf8 = ArrayPool<byte>.Shared.Rent(Math.Max(queueUtf8.Length, 1));
+        _queueUtf8 = ArrayPool<byte>.Shared.Rent(Math.Max(queueUtf8.Length, 32));
         queueUtf8.CopyTo(_queueUtf8);
 
         _frameBuffer = ArrayPool<byte>.Shared.Rent(Math.Max(initialBufferCapacity, headerOffset + 256));
-        _flatMessageIds = ArrayPool<byte>.Shared.Rent(Math.Max(initialMessageCapacity * 16, 256));
-        _messageOffsets = ArrayPool<int>.Shared.Rent(Math.Max(initialMessageCapacity + 1, 65));
-        _messageOffsets[0] = headerOffset;
+        _flatMessageIds = ArrayPool<byte>.Shared.Rent(Math.Max(initialMessageCapacity * 16, 1024));
+    }
+
+    private void Reset(ReadOnlySpan<byte> destinationUtf8, ReadOnlySpan<byte> queueUtf8, int headerOffset)
+    {
+        _disposed = false;
+        HeaderOffset = headerOffset;
+        MessageCount = 0;
+        PayloadBytes = 0;
+        DestinationUtf8Length = destinationUtf8.Length;
+        QueueUtf8Length = queueUtf8.Length;
+
+        if (_destinationUtf8!.Length < destinationUtf8.Length)
+        {
+            ArrayPool<byte>.Shared.Return(_destinationUtf8);
+            _destinationUtf8 = ArrayPool<byte>.Shared.Rent(destinationUtf8.Length);
+        }
+        destinationUtf8.CopyTo(_destinationUtf8);
+
+        if (_queueUtf8!.Length < queueUtf8.Length)
+        {
+            ArrayPool<byte>.Shared.Return(_queueUtf8);
+            _queueUtf8 = ArrayPool<byte>.Shared.Rent(queueUtf8.Length);
+        }
+        queueUtf8.CopyTo(_queueUtf8);
     }
 
     public bool MatchesRoute(ReadOnlySpan<byte> destinationUtf8, ReadOnlySpan<byte> queueUtf8)
@@ -83,35 +135,76 @@ public sealed class PooledOutgoingGroup : IDisposable
         messageId16.CopyTo(_flatMessageIds.AsSpan(idPos, 16));
 
         MessageCount++;
-        if (MessageCount >= _messageOffsets!.Length)
-        {
-            var nextOffsets = ArrayPool<int>.Shared.Rent(_messageOffsets.Length * 2);
-            _messageOffsets.AsSpan(0, MessageCount).CopyTo(nextOffsets);
-            ArrayPool<int>.Shared.Return(_messageOffsets);
-            _messageOffsets = nextOffsets;
-        }
-        _messageOffsets[MessageCount] = HeaderOffset + PayloadBytes;
     }
 
     /// <summary>
     /// Deserializes all messages in this group (only invoked on rare failure/retry paths).
+    /// Walks message boundaries directly without maintaining an offsets array on the hot path.
     /// </summary>
     public List<Message> DeserializeMessages(IMessageSerializer serializer)
     {
-        List<Message> result = [with(MessageCount)];
-        var frameSpan = _frameBuffer.AsSpan();
-        var offsets = _messageOffsets!;
-        for (var i = 0; i < MessageCount; i++)
+        if (MessageCount == 0)
+            return [];
+
+        if (serializer.FormatVersion == 2)
         {
-            var start = offsets[i];
-            var len = offsets[i + 1] - start;
-            result.Add(serializer.ToMessage(frameSpan.Slice(start, len)));
+            List<Message> result = [with(MessageCount)];
+            var frameSpan = _frameBuffer.AsSpan(HeaderOffset, PayloadBytes);
+            var pos = 0;
+            for (var i = 0; i < MessageCount && pos + MessageFormatV2.HeaderSize <= frameSpan.Length; i++)
+            {
+                var len = BinaryPrimitives.ReadInt32LittleEndian(frameSpan.Slice(pos));
+                if (len < MessageFormatV2.HeaderSize || pos + len > frameSpan.Length)
+                    break;
+                result.Add(serializer.ToMessage(frameSpan.Slice(pos, len)));
+                pos += len;
+            }
+            return result;
         }
-        return result;
+
+        // V1 fallback: HeaderOffset is >= 4 (8 for V1), so write count prefix right before payload
+        if (HeaderOffset >= sizeof(int))
+        {
+            BinaryPrimitives.WriteInt32LittleEndian(_frameBuffer.AsSpan(HeaderOffset - sizeof(int)), MessageCount);
+            var decoded = serializer.ReadMessages(new ReadOnlySequence<byte>(_frameBuffer!, HeaderOffset - sizeof(int), PayloadBytes + sizeof(int)));
+            return decoded as List<Message> ?? new List<Message>(decoded);
+        }
+
+        var tmp = ArrayPool<byte>.Shared.Rent(PayloadBytes + sizeof(int));
+        try
+        {
+            BinaryPrimitives.WriteInt32LittleEndian(tmp, MessageCount);
+            _frameBuffer.AsSpan(HeaderOffset, PayloadBytes).CopyTo(tmp.AsSpan(sizeof(int)));
+            var decoded = serializer.ReadMessages(new ReadOnlySequence<byte>(tmp, 0, PayloadBytes + sizeof(int)));
+            return decoded as List<Message> ?? new List<Message>(decoded);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(tmp);
+        }
     }
 
     public void Dispose()
     {
+        if (_disposed)
+            return;
+        _disposed = true;
+
+        if (_frameBuffer is not null
+            && _flatMessageIds is not null
+            && _destinationUtf8 is not null
+            && _queueUtf8 is not null
+            && _frameBuffer.Length <= MaxRetainedFrameBytes
+            && _flatMessageIds.Length <= MaxRetainedIdBytes
+            && Volatile.Read(ref _poolCount) < MaxPooledInstances)
+        {
+            MessageCount = 0;
+            PayloadBytes = 0;
+            _pool.Enqueue(this);
+            Interlocked.Increment(ref _poolCount);
+            return;
+        }
+
         if (_frameBuffer is not null)
         {
             ArrayPool<byte>.Shared.Return(_frameBuffer);
@@ -131,11 +224,6 @@ public sealed class PooledOutgoingGroup : IDisposable
         {
             ArrayPool<byte>.Shared.Return(_queueUtf8);
             _queueUtf8 = null;
-        }
-        if (_messageOffsets is not null)
-        {
-            ArrayPool<int>.Shared.Return(_messageOffsets);
-            _messageOffsets = null;
         }
     }
 }

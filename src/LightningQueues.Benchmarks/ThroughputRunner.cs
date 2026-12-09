@@ -103,6 +103,13 @@ public static class ThroughputRunner
             options: LmdbStorageOptions.MaxThroughput());
 
         await RunEndToEndBatchReceiveAsync(
+            name: "E2E Batch+RecvBatch 1KB (Max, pooled)",
+            messageCount: quick ? 20_000 : 50_000,
+            payloadSize: 1024,
+            options: LmdbStorageOptions.MaxThroughput(),
+            poolPayloads: true);
+
+        await RunEndToEndBatchReceiveAsync(
             name: "E2E BatchSend+ReceiveBatch 64B (Durable)",
             messageCount: quick ? 5_000 : 20_000,
             payloadSize: 64,
@@ -433,7 +440,8 @@ public static class ThroughputRunner
         string name,
         int messageCount,
         int payloadSize,
-        LmdbStorageOptions? options)
+        LmdbStorageOptions? options,
+        bool poolPayloads = false)
     {
         var basePath = Path.Combine(Path.GetTempPath(), "lq-throughput", Guid.NewGuid().ToString("N"));
         var senderPath = Path.Combine(basePath, "sender");
@@ -463,7 +471,7 @@ public static class ThroughputRunner
         try
         {
             var (warmMsgs, warmIds) = BuildMessages(destUri, payload, 200);
-            await RunBatchReceivePassAsync(sender, receiver, warmMsgs, warmIds);
+            await RunBatchReceivePassAsync(sender, receiver, warmMsgs, warmIds, poolPayloads);
 
             var (timedMsgs, timedIds) = BuildMessages(destUri, payload, messageCount);
 
@@ -474,7 +482,7 @@ public static class ThroughputRunner
             var allocBefore = GC.GetTotalAllocatedBytes(precise: true);
 
             var sw = Stopwatch.StartNew();
-            await RunBatchReceivePassAsync(sender, receiver, timedMsgs, timedIds);
+            await RunBatchReceivePassAsync(sender, receiver, timedMsgs, timedIds, poolPayloads);
             sw.Stop();
 
             var allocAfter = GC.GetTotalAllocatedBytes(precise: true);
@@ -495,14 +503,14 @@ public static class ThroughputRunner
         }
     }
 
-    private static async Task RunBatchReceivePassAsync(Queue sender, Queue receiver, Message[] messages, HashSet<Guid> expectedIds)
+    private static async Task RunBatchReceivePassAsync(Queue sender, Queue receiver, Message[] messages, HashSet<Guid> expectedIds, bool poolPayloads = false)
     {
         var remaining = messages.Length;
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
 
         var receiveTask = Task.Run(async () =>
         {
-            await foreach (var batch in receiver.ReceiveBatch("receiver", maxBatchSize: 512, pollIntervalInMilliseconds: 10, cancellationToken: cts.Token))
+            await foreach (var batch in receiver.ReceiveBatch("receiver", maxBatchSize: 512, pollIntervalInMilliseconds: 10, poolPayloads: poolPayloads, cancellationToken: cts.Token))
             {
                 var span = batch.Messages.Span;
                 for (var i = 0; i < span.Length; i++)

@@ -29,9 +29,9 @@ public class QueueConfiguration
     private IMessageSerializer? _serializer;
     private ILogger? _logger;
     private TimeSpan _timeoutBatchAfter;
-    private int _senderBatchSize = 500;
+    private int _senderBatchSize = 1000;
     private int _maxBatchBytes = 1024 * 1024;
-    private int _maxInFlightBatches = 4;
+    private int _maxInFlightBatches = 8;
 
     /// <summary>
     /// Gets the message serializer used for converting messages to and from binary format.

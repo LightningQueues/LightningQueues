@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace LightningQueues.Serialization.V2;
@@ -12,15 +13,19 @@ namespace LightningQueues.Serialization.V2;
 /// <summary>
 /// High-performance single-pass serializer for the unified V2 Wire == Storage format.
 /// Eliminates virtual IBufferWriter calls, double string scanning where possible,
-/// and UTF-8 -> UTF-16 decoding on cached queue/URI strings.
+/// and UTF-8 <-> UTF-16 transcoding on cached queue/URI/header strings.
 /// </summary>
 public sealed class V2MessageSerializer : IMessageSerializer
 {
     private const string SentAttemptsHeaderKey = "sent-attempts";
     private const int Utf8CacheSize = 64; // Power of 2 for fast bitmask indexing
     private const int Utf8CacheMask = Utf8CacheSize - 1;
+    private const int EncodeCacheSize = 128;
+    private const int EncodeCacheMask = EncodeCacheSize - 1;
+    private const int MaxCachedEncodeChars = 256;
 
     private readonly Utf8CacheEntry?[] _utf8Cache = new Utf8CacheEntry?[Utf8CacheSize];
+    private static readonly Utf8EncodeCacheEntry?[] _encodeCache = new Utf8EncodeCacheEntry?[EncodeCacheSize];
 
     [ThreadStatic]
     private static byte[]? _tlsSingleBuffer;
@@ -30,6 +35,60 @@ public sealed class V2MessageSerializer : IMessageSerializer
         public readonly byte[] Utf8Bytes = utf8Bytes;
         public readonly string Value = value;
         public readonly ReadOnlyMemory<char> Memory = value.AsMemory();
+    }
+
+    private sealed class Utf8EncodeCacheEntry(string text, byte[] utf8Bytes)
+    {
+        public readonly string Text = text;
+        public readonly byte[] Utf8Bytes = utf8Bytes;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static byte[]? TryGetCachedUtf8(ReadOnlyMemory<char> mem)
+    {
+        if (!MemoryMarshal.TryGetString(mem, out var text, out var start, out var length)
+            || start != 0 || length != text.Length || length > MaxCachedEncodeChars)
+        {
+            return null;
+        }
+
+        var slot = (RuntimeHelpers.GetHashCode(text) >> 4) & EncodeCacheMask;
+        var entry = _encodeCache[slot];
+        if (entry is not null && ReferenceEquals(entry.Text, text))
+            return entry.Utf8Bytes;
+
+        return PopulateEncodeCache(text, slot);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static byte[] PopulateEncodeCache(string text, int slot)
+    {
+        var bytes = Encoding.UTF8.GetBytes(text);
+        _encodeCache[slot] = new Utf8EncodeCacheEntry(text, bytes);
+        return bytes;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int GetUtf8ByteCountCached(ReadOnlyMemory<char> mem)
+    {
+        if (mem.IsEmpty)
+            return 0;
+        var cached = TryGetCachedUtf8(mem);
+        return cached is not null ? cached.Length : Encoding.UTF8.GetByteCount(mem.Span);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int WriteUtf8Cached(ReadOnlyMemory<char> mem, Span<byte> destination)
+    {
+        if (mem.IsEmpty)
+            return 0;
+        var cached = TryGetCachedUtf8(mem);
+        if (cached is not null)
+        {
+            cached.AsSpan().CopyTo(destination);
+            return cached.Length;
+        }
+        return Encoding.UTF8.GetBytes(mem.Span, destination);
     }
 
     public int FormatVersion => 2;
@@ -49,12 +108,13 @@ public sealed class V2MessageSerializer : IMessageSerializer
 
     /// <summary>
     /// Computes the exact serialized byte size of a single V2 message.
+    /// Uses the O(1) string-reference UTF-8 cache for Queue/Destination/SubQueue/Headers.
     /// </summary>
     public static int GetSerializedSize(in Message message)
     {
-        var queueLen = Encoding.UTF8.GetByteCount(message.Queue.Span);
-        var destLen = Encoding.UTF8.GetByteCount(message.DestinationUri.Span);
-        var subQueueLen = Encoding.UTF8.GetByteCount(message.SubQueue.Span);
+        var queueLen = GetUtf8ByteCountCached(message.Queue);
+        var destLen = GetUtf8ByteCountCached(message.DestinationUri);
+        var subQueueLen = GetUtf8ByteCountCached(message.SubQueue);
 
         var headersBytes = 0;
         var headerCount = message.Headers.Count;
@@ -67,8 +127,8 @@ public sealed class V2MessageSerializer : IMessageSerializer
                 if (key.Span.SequenceEqual(sentAttemptsKeySpan))
                     continue; // Stored in fixed header SentAttempts field
                 headersBytes += sizeof(ushort) * 2
-                    + Encoding.UTF8.GetByteCount(key.Span)
-                    + Encoding.UTF8.GetByteCount(val.Span);
+                    + GetUtf8ByteCountCached(key)
+                    + GetUtf8ByteCountCached(val);
             }
         }
 
@@ -101,18 +161,17 @@ public sealed class V2MessageSerializer : IMessageSerializer
     /// </summary>
     public static int WriteMessage(Span<byte> destination, in Message message)
     {
-        var queueSpan = message.Queue.Span;
-        var destSpan = message.DestinationUri.Span;
-        var subQueueSpan = message.SubQueue.Span;
+        if (destination.Length < MessageFormatV2.HeaderSize)
+            throw new ArgumentException("Destination span too small for V2 header", nameof(destination));
 
         var pos = MessageFormatV2.HeaderSize;
-        var queueLen = queueSpan.IsEmpty ? 0 : Encoding.UTF8.GetBytes(queueSpan, destination.Slice(pos));
+        var queueLen = WriteUtf8Cached(message.Queue, destination.Slice(pos));
         pos += queueLen;
 
-        var destLen = destSpan.IsEmpty ? 0 : Encoding.UTF8.GetBytes(destSpan, destination.Slice(pos));
+        var destLen = WriteUtf8Cached(message.DestinationUri, destination.Slice(pos));
         pos += destLen;
 
-        var subQueueLen = subQueueSpan.IsEmpty ? 0 : Encoding.UTF8.GetBytes(subQueueSpan, destination.Slice(pos));
+        var subQueueLen = WriteUtf8Cached(message.SubQueue, destination.Slice(pos));
         pos += subQueueLen;
 
         if (queueLen > ushort.MaxValue || destLen > ushort.MaxValue || subQueueLen > ushort.MaxValue)
@@ -138,9 +197,9 @@ public sealed class V2MessageSerializer : IMessageSerializer
                 var headerLenPos = pos;
                 pos += sizeof(ushort) * 2;
 
-                var kl = k.IsEmpty ? 0 : Encoding.UTF8.GetBytes(k.Span, destination.Slice(pos));
+                var kl = WriteUtf8Cached(k, destination.Slice(pos));
                 pos += kl;
-                var vl = v.IsEmpty ? 0 : Encoding.UTF8.GetBytes(v.Span, destination.Slice(pos));
+                var vl = WriteUtf8Cached(v, destination.Slice(pos));
                 pos += vl;
 
                 if (kl > ushort.MaxValue || vl > ushort.MaxValue)
@@ -177,19 +236,39 @@ public sealed class V2MessageSerializer : IMessageSerializer
             maxAttempts = message.MaxAttempts.Value;
         }
 
-        BinaryPrimitives.WriteInt32LittleEndian(destination.Slice(MessageFormatV2.OffsetTotalLength), totalLength);
-        message.Id.SourceInstanceId.TryWriteBytes(destination.Slice(MessageFormatV2.OffsetSourceInstanceId, 16));
-        message.Id.MessageIdentifier.TryWriteBytes(destination.Slice(MessageFormatV2.OffsetMessageIdentifier, 16));
-        BinaryPrimitives.WriteInt64LittleEndian(destination.Slice(MessageFormatV2.OffsetSentAt), message.SentAt.ToBinary());
-        BinaryPrimitives.WriteInt64LittleEndian(destination.Slice(MessageFormatV2.OffsetDeliverBy), deliverByBinary);
-        BinaryPrimitives.WriteInt32LittleEndian(destination.Slice(MessageFormatV2.OffsetMaxAttempts), maxAttempts);
-        BinaryPrimitives.WriteUInt16LittleEndian(destination.Slice(MessageFormatV2.OffsetQueueByteLen), (ushort)queueLen);
-        BinaryPrimitives.WriteUInt16LittleEndian(destination.Slice(MessageFormatV2.OffsetDestinationByteLen), (ushort)destLen);
-        BinaryPrimitives.WriteUInt16LittleEndian(destination.Slice(MessageFormatV2.OffsetSubQueueByteLen), (ushort)subQueueLen);
-        BinaryPrimitives.WriteUInt16LittleEndian(destination.Slice(MessageFormatV2.OffsetHeaderCount), (ushort)writtenHeaderCount);
-        BinaryPrimitives.WriteInt32LittleEndian(destination.Slice(MessageFormatV2.OffsetDataLength), dataSpan.Length);
-        BinaryPrimitives.WriteUInt16LittleEndian(destination.Slice(MessageFormatV2.OffsetSentAttempts), sentAttempts);
-        BinaryPrimitives.WriteUInt16LittleEndian(destination.Slice(MessageFormatV2.OffsetFlags), flags);
+        if (BitConverter.IsLittleEndian)
+        {
+            ref var dst = ref MemoryMarshal.GetReference(destination);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, MessageFormatV2.OffsetTotalLength), totalLength);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, MessageFormatV2.OffsetSourceInstanceId), message.Id.SourceInstanceId);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, MessageFormatV2.OffsetMessageIdentifier), message.Id.MessageIdentifier);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, MessageFormatV2.OffsetSentAt), message.SentAt.ToBinary());
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, MessageFormatV2.OffsetDeliverBy), deliverByBinary);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, MessageFormatV2.OffsetMaxAttempts), maxAttempts);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, MessageFormatV2.OffsetQueueByteLen), (ushort)queueLen);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, MessageFormatV2.OffsetDestinationByteLen), (ushort)destLen);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, MessageFormatV2.OffsetSubQueueByteLen), (ushort)subQueueLen);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, MessageFormatV2.OffsetHeaderCount), (ushort)writtenHeaderCount);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, MessageFormatV2.OffsetDataLength), dataSpan.Length);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, MessageFormatV2.OffsetSentAttempts), sentAttempts);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, MessageFormatV2.OffsetFlags), flags);
+        }
+        else
+        {
+            BinaryPrimitives.WriteInt32LittleEndian(destination.Slice(MessageFormatV2.OffsetTotalLength), totalLength);
+            message.Id.SourceInstanceId.TryWriteBytes(destination.Slice(MessageFormatV2.OffsetSourceInstanceId, 16));
+            message.Id.MessageIdentifier.TryWriteBytes(destination.Slice(MessageFormatV2.OffsetMessageIdentifier, 16));
+            BinaryPrimitives.WriteInt64LittleEndian(destination.Slice(MessageFormatV2.OffsetSentAt), message.SentAt.ToBinary());
+            BinaryPrimitives.WriteInt64LittleEndian(destination.Slice(MessageFormatV2.OffsetDeliverBy), deliverByBinary);
+            BinaryPrimitives.WriteInt32LittleEndian(destination.Slice(MessageFormatV2.OffsetMaxAttempts), maxAttempts);
+            BinaryPrimitives.WriteUInt16LittleEndian(destination.Slice(MessageFormatV2.OffsetQueueByteLen), (ushort)queueLen);
+            BinaryPrimitives.WriteUInt16LittleEndian(destination.Slice(MessageFormatV2.OffsetDestinationByteLen), (ushort)destLen);
+            BinaryPrimitives.WriteUInt16LittleEndian(destination.Slice(MessageFormatV2.OffsetSubQueueByteLen), (ushort)subQueueLen);
+            BinaryPrimitives.WriteUInt16LittleEndian(destination.Slice(MessageFormatV2.OffsetHeaderCount), (ushort)writtenHeaderCount);
+            BinaryPrimitives.WriteInt32LittleEndian(destination.Slice(MessageFormatV2.OffsetDataLength), dataSpan.Length);
+            BinaryPrimitives.WriteUInt16LittleEndian(destination.Slice(MessageFormatV2.OffsetSentAttempts), sentAttempts);
+            BinaryPrimitives.WriteUInt16LittleEndian(destination.Slice(MessageFormatV2.OffsetFlags), flags);
+        }
 
         return totalLength;
     }
@@ -296,40 +375,90 @@ public sealed class V2MessageSerializer : IMessageSerializer
         if (buffer.Length < MessageFormatV2.HeaderSize)
             throw new ProtocolViolationException($"V2 message buffer too small: {buffer.Length} bytes");
 
-        var totalLen = BinaryPrimitives.ReadInt32LittleEndian(buffer.Slice(MessageFormatV2.OffsetTotalLength));
-        if (totalLen < MessageFormatV2.HeaderSize || totalLen > buffer.Length)
-            throw new ProtocolViolationException($"Invalid V2 message length: {totalLen} (buffer: {buffer.Length})");
-
-        var flags = BinaryPrimitives.ReadUInt16LittleEndian(buffer.Slice(MessageFormatV2.OffsetFlags));
-        if ((flags & MessageFormatV2.VersionMask) != MessageFormatV2.Version2)
-            throw new ProtocolViolationException($"Unsupported V2 message format version: {flags & MessageFormatV2.VersionMask}");
-
-        var id = new MessageId
-        {
-            SourceInstanceId = new Guid(buffer.Slice(MessageFormatV2.OffsetSourceInstanceId, 16)),
-            MessageIdentifier = new Guid(buffer.Slice(MessageFormatV2.OffsetMessageIdentifier, 16))
-        };
-
-        var sentAt = DateTime.FromBinary(BinaryPrimitives.ReadInt64LittleEndian(buffer.Slice(MessageFormatV2.OffsetSentAt)));
-
+        int totalLen;
+        ushort flags;
+        MessageId id;
+        DateTime sentAt;
         DateTime? deliverBy = null;
-        if ((flags & MessageFormatV2.FlagHasDeliverBy) != 0)
-        {
-            deliverBy = DateTime.FromBinary(BinaryPrimitives.ReadInt64LittleEndian(buffer.Slice(MessageFormatV2.OffsetDeliverBy))).ToLocalTime();
-        }
-
         int? maxAttempts = null;
-        if ((flags & MessageFormatV2.FlagHasMaxAttempts) != 0)
-        {
-            maxAttempts = BinaryPrimitives.ReadInt32LittleEndian(buffer.Slice(MessageFormatV2.OffsetMaxAttempts));
-        }
+        ushort queueLen;
+        ushort destLen;
+        ushort subQueueLen;
+        ushort headerCount;
+        int dataLength;
+        ushort sentAttempts;
 
-        var queueLen = BinaryPrimitives.ReadUInt16LittleEndian(buffer.Slice(MessageFormatV2.OffsetQueueByteLen));
-        var destLen = BinaryPrimitives.ReadUInt16LittleEndian(buffer.Slice(MessageFormatV2.OffsetDestinationByteLen));
-        var subQueueLen = BinaryPrimitives.ReadUInt16LittleEndian(buffer.Slice(MessageFormatV2.OffsetSubQueueByteLen));
-        var headerCount = BinaryPrimitives.ReadUInt16LittleEndian(buffer.Slice(MessageFormatV2.OffsetHeaderCount));
-        var dataLength = BinaryPrimitives.ReadInt32LittleEndian(buffer.Slice(MessageFormatV2.OffsetDataLength));
-        var sentAttempts = BinaryPrimitives.ReadUInt16LittleEndian(buffer.Slice(MessageFormatV2.OffsetSentAttempts));
+        if (BitConverter.IsLittleEndian)
+        {
+            ref var src = ref MemoryMarshal.GetReference(buffer);
+            totalLen = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref src, MessageFormatV2.OffsetTotalLength));
+            if (totalLen < MessageFormatV2.HeaderSize || totalLen > buffer.Length)
+                throw new ProtocolViolationException($"Invalid V2 message length: {totalLen} (buffer: {buffer.Length})");
+
+            flags = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref src, MessageFormatV2.OffsetFlags));
+            if ((flags & MessageFormatV2.VersionMask) != MessageFormatV2.Version2)
+                throw new ProtocolViolationException($"Unsupported V2 message format version: {flags & MessageFormatV2.VersionMask}");
+
+            id = new MessageId
+            {
+                SourceInstanceId = Unsafe.ReadUnaligned<Guid>(ref Unsafe.Add(ref src, MessageFormatV2.OffsetSourceInstanceId)),
+                MessageIdentifier = Unsafe.ReadUnaligned<Guid>(ref Unsafe.Add(ref src, MessageFormatV2.OffsetMessageIdentifier))
+            };
+
+            sentAt = DateTime.FromBinary(Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref src, MessageFormatV2.OffsetSentAt)));
+
+            if ((flags & MessageFormatV2.FlagHasDeliverBy) != 0)
+            {
+                deliverBy = DateTime.FromBinary(Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref src, MessageFormatV2.OffsetDeliverBy))).ToLocalTime();
+            }
+
+            if ((flags & MessageFormatV2.FlagHasMaxAttempts) != 0)
+            {
+                maxAttempts = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref src, MessageFormatV2.OffsetMaxAttempts));
+            }
+
+            queueLen = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref src, MessageFormatV2.OffsetQueueByteLen));
+            destLen = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref src, MessageFormatV2.OffsetDestinationByteLen));
+            subQueueLen = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref src, MessageFormatV2.OffsetSubQueueByteLen));
+            headerCount = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref src, MessageFormatV2.OffsetHeaderCount));
+            dataLength = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref src, MessageFormatV2.OffsetDataLength));
+            sentAttempts = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref src, MessageFormatV2.OffsetSentAttempts));
+        }
+        else
+        {
+            totalLen = BinaryPrimitives.ReadInt32LittleEndian(buffer.Slice(MessageFormatV2.OffsetTotalLength));
+            if (totalLen < MessageFormatV2.HeaderSize || totalLen > buffer.Length)
+                throw new ProtocolViolationException($"Invalid V2 message length: {totalLen} (buffer: {buffer.Length})");
+
+            flags = BinaryPrimitives.ReadUInt16LittleEndian(buffer.Slice(MessageFormatV2.OffsetFlags));
+            if ((flags & MessageFormatV2.VersionMask) != MessageFormatV2.Version2)
+                throw new ProtocolViolationException($"Unsupported V2 message format version: {flags & MessageFormatV2.VersionMask}");
+
+            id = new MessageId
+            {
+                SourceInstanceId = new Guid(buffer.Slice(MessageFormatV2.OffsetSourceInstanceId, 16)),
+                MessageIdentifier = new Guid(buffer.Slice(MessageFormatV2.OffsetMessageIdentifier, 16))
+            };
+
+            sentAt = DateTime.FromBinary(BinaryPrimitives.ReadInt64LittleEndian(buffer.Slice(MessageFormatV2.OffsetSentAt)));
+
+            if ((flags & MessageFormatV2.FlagHasDeliverBy) != 0)
+            {
+                deliverBy = DateTime.FromBinary(BinaryPrimitives.ReadInt64LittleEndian(buffer.Slice(MessageFormatV2.OffsetDeliverBy))).ToLocalTime();
+            }
+
+            if ((flags & MessageFormatV2.FlagHasMaxAttempts) != 0)
+            {
+                maxAttempts = BinaryPrimitives.ReadInt32LittleEndian(buffer.Slice(MessageFormatV2.OffsetMaxAttempts));
+            }
+
+            queueLen = BinaryPrimitives.ReadUInt16LittleEndian(buffer.Slice(MessageFormatV2.OffsetQueueByteLen));
+            destLen = BinaryPrimitives.ReadUInt16LittleEndian(buffer.Slice(MessageFormatV2.OffsetDestinationByteLen));
+            subQueueLen = BinaryPrimitives.ReadUInt16LittleEndian(buffer.Slice(MessageFormatV2.OffsetSubQueueByteLen));
+            headerCount = BinaryPrimitives.ReadUInt16LittleEndian(buffer.Slice(MessageFormatV2.OffsetHeaderCount));
+            dataLength = BinaryPrimitives.ReadInt32LittleEndian(buffer.Slice(MessageFormatV2.OffsetDataLength));
+            sentAttempts = BinaryPrimitives.ReadUInt16LittleEndian(buffer.Slice(MessageFormatV2.OffsetSentAttempts));
+        }
 
         var pos = MessageFormatV2.HeaderSize;
         if (pos + queueLen + destLen + subQueueLen > totalLen)
@@ -442,7 +571,7 @@ public sealed class V2MessageSerializer : IMessageSerializer
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private string InternUtf8String(ReadOnlySpan<byte> utf8Bytes)
+    internal string InternUtf8String(ReadOnlySpan<byte> utf8Bytes)
     {
         var slot = HashUtf8(utf8Bytes) & Utf8CacheMask;
         var entry = _utf8Cache[slot];
@@ -468,12 +597,13 @@ public sealed class V2MessageSerializer : IMessageSerializer
         uint h = (uint)len * 2654435761u;
         if (len >= 4)
         {
-            h ^= BinaryPrimitives.ReadUInt32LittleEndian(bytes);
+            ref var r = ref MemoryMarshal.GetReference(bytes);
+            h ^= Unsafe.ReadUnaligned<uint>(ref r);
             h = (h << 13) | (h >> 19);
-            h ^= BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice(len - 4));
+            h ^= Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref r, len - 4));
             if (len >= 12)
             {
-                h ^= BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice(len >> 1));
+                h ^= Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref r, len >> 1));
             }
         }
         else

@@ -135,4 +135,58 @@ public class ConcurrencyAndBatchReceiveTests : TestBase
 
         counts.ShouldBe([perReceiver, perReceiver, perReceiver]);
     }
+
+    public async Task receive_batch_with_pooled_payloads_and_large_1kb_multi_batch_preserves_data()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var receiver = new QueueConfiguration()
+            .WithDefaultsForTest(Console)
+            .BuildAndStartQueue("receiver");
+
+        using var sender = new QueueConfiguration()
+            .WithDefaultsForTest(Console)
+            .WithSenderBatchSize(500, maxBytes: 256 * 1024) // Forces byte-capped multi-batch pipelining
+            .WithMaxInFlightBatches(4)
+            .BuildAndStartQueue("sender");
+
+        const int totalMessages = 1200;
+        var dest = $"lq.tcp://localhost:{receiver.Endpoint.Port}";
+        var messages = new Message[totalMessages];
+        var seenIndices = new bool[totalMessages];
+
+        for (var i = 0; i < totalMessages; i++)
+        {
+            var payload = new byte[1024];
+            BitConverter.TryWriteBytes(payload, i);
+            BitConverter.TryWriteBytes(payload.AsSpan(1020), ~i);
+            messages[i] = Message.Create(data: payload, queue: "receiver", destinationUri: dest);
+        }
+
+        sender.Send(messages.AsSpan());
+
+        var received = 0;
+        await foreach (var batch in receiver.ReceiveBatch("receiver", maxBatchSize: 200, poolPayloads: true, cancellationToken: cts.Token))
+        {
+            foreach (var msg in batch.Messages.Span)
+            {
+                msg.Data.Length.ShouldBe(1024);
+                var span = msg.Data.Span;
+                var idx = BitConverter.ToInt32(span);
+                var check = BitConverter.ToInt32(span.Slice(1020));
+                check.ShouldBe(~idx);
+                seenIndices[idx].ShouldBeFalse();
+                seenIndices[idx] = true;
+                received++;
+            }
+
+            batch.SuccessfullyReceivedAll();
+            batch.CommitChanges();
+
+            if (received == totalMessages)
+                break;
+        }
+
+        received.ShouldBe(totalMessages);
+        seenIndices.ShouldAllBe(x => x);
+    }
 }

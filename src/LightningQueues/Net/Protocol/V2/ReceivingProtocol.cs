@@ -4,6 +4,8 @@ using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Channels;
@@ -17,10 +19,11 @@ using Microsoft.Extensions.Logging;
 namespace LightningQueues.Net.Protocol.V2;
 
 /// <summary>
-/// High-throughput V2 receiving protocol.
-/// Reads 14-byte framed batches of unified V2 messages, splits them in O(1) via fixed TotalMessageLength,
-/// stores raw bytes directly into LMDB with zero deserialization, notifies Queue receivers immediately,
-/// and replies with a 5-byte binary ack (supporting persistent & pipelined connections).
+/// High-throughput buffered and frame-coalescing V2 receiving protocol.
+/// Reads into a persistent per-connection pooled buffer (eliminating separate header ReadAsync syscalls),
+/// coalesces multiple ready pipelined frames into a SINGLE LMDB write transaction + SINGLE coalesced ack WriteAsync,
+/// validates and stores raw bytes directly with ZERO RawMessageInfo[] allocations and ZERO deserialization,
+/// and notifies Queue receivers using zero-allocation UTF-8 string interning.
 /// </summary>
 public sealed class ReceivingProtocol(
     IMessageStore store,
@@ -29,6 +32,11 @@ public sealed class ReceivingProtocol(
     Uri receivingUri,
     ILogger logger) : ProtocolBase(logger), IReceivingProtocol
 {
+    private const int InitialReadBufferSize = 256 * 1024;
+    private const int MaxCoalescedFrames = 16;
+
+    private readonly V2MessageSerializer? _v2Serializer = serializer as V2MessageSerializer;
+
     public async ValueTask ReceiveConnectionAsync(
         Stream stream,
         ChannelWriter<Message>? receivedChannel,
@@ -39,114 +47,207 @@ public sealed class ReceivingProtocol(
         var disposeSecured = !ReferenceEquals(securedStream, stream);
         try
         {
-            var headerBuffer = ArrayPool<byte>.Shared.Rent(ConstantsV2.FrameHeaderSize);
-            var ackBuffer = ArrayPool<byte>.Shared.Rent(ConstantsV2.AckFrameSize);
+            var readBuf = ArrayPool<byte>.Shared.Rent(InitialReadBufferSize);
+            var ackBuf = ArrayPool<byte>.Shared.Rent(ConstantsV2.AckFrameSize * MaxCoalescedFrames);
+            var frames = new RawV2FrameSlice[MaxCoalescedFrames];
+            var seqIds = new int[MaxCoalescedFrames];
+            var buffered = 0;
+            var consumed = 0;
+
             try
             {
                 while (!cancellationToken.IsCancellationRequested)
                 {
-                    var gotHeader = await ReadExactOrEofAsync(
-                        securedStream,
-                        headerBuffer.AsMemory(0, ConstantsV2.FrameHeaderSize),
-                        cancellationToken).ConfigureAwait(false);
+                    // 1. Ensure at least one 14-byte frame header is buffered
+                    while (buffered - consumed < ConstantsV2.FrameHeaderSize)
+                    {
+                        CompactBuffer(readBuf, ref buffered, ref consumed);
+                        var read = await securedStream.ReadAsync(
+                            readBuf.AsMemory(buffered, readBuf.Length - buffered),
+                            cancellationToken).ConfigureAwait(false);
 
-                    if (!gotHeader)
-                        break; // Clean EOF between frames
+                        if (read == 0)
+                        {
+                            if (buffered == 0)
+                                return; // Clean EOF between frames
+                            throw new ProtocolViolationException("V2 connection closed mid-header");
+                        }
 
-                    var magic = BinaryPrimitives.ReadUInt16LittleEndian(headerBuffer.AsSpan(ConstantsV2.OffsetMagic));
+                        buffered += read;
+                    }
+
+                    // 2. Parse and validate first frame header
+                    var magic = BinaryPrimitives.ReadUInt16LittleEndian(readBuf.AsSpan(consumed + ConstantsV2.OffsetMagic));
                     if (magic != ConstantsV2.FrameMagic)
                         throw new ProtocolViolationException($"Invalid V2 frame magic: 0x{magic:X4}");
 
-                    var seqId = BinaryPrimitives.ReadInt32LittleEndian(headerBuffer.AsSpan(ConstantsV2.OffsetSequenceId));
-                    var payloadBytes = BinaryPrimitives.ReadInt32LittleEndian(headerBuffer.AsSpan(ConstantsV2.OffsetPayloadBytes));
-                    var messageCount = BinaryPrimitives.ReadInt32LittleEndian(headerBuffer.AsSpan(ConstantsV2.OffsetMessageCount));
+                    var seqId = BinaryPrimitives.ReadInt32LittleEndian(readBuf.AsSpan(consumed + ConstantsV2.OffsetSequenceId));
+                    var payloadBytes = BinaryPrimitives.ReadInt32LittleEndian(readBuf.AsSpan(consumed + ConstantsV2.OffsetPayloadBytes));
+                    var messageCount = BinaryPrimitives.ReadInt32LittleEndian(readBuf.AsSpan(consumed + ConstantsV2.OffsetMessageCount));
 
                     Logger.ReceiverReceivedLength(payloadBytes);
 
                     if (payloadBytes <= 0 || messageCount <= 0 || messageCount > 100_000)
                         throw new ProtocolViolationException($"Invalid V2 frame dimensions: payload={payloadBytes}, count={messageCount}");
 
-                    var payloadBuffer = ArrayPool<byte>.Shared.Rent(payloadBytes);
+                    var totalNeeded = ConstantsV2.FrameHeaderSize + payloadBytes;
+                    if (readBuf.Length < totalNeeded)
+                    {
+                        var grown = ArrayPool<byte>.Shared.Rent(totalNeeded);
+                        var unread = buffered - consumed;
+                        if (unread > 0)
+                            Buffer.BlockCopy(readBuf, consumed, grown, 0, unread);
+                        ArrayPool<byte>.Shared.Return(readBuf);
+                        readBuf = grown;
+                        buffered = unread;
+                        consumed = 0;
+                    }
+                    else if (readBuf.Length - consumed < totalNeeded)
+                    {
+                        CompactBuffer(readBuf, ref buffered, ref consumed);
+                    }
+
+                    // 3. Read remaining bytes for frame 0 (any extra pipelined frames arrive in the same ReadAsync!)
+                    while (buffered - consumed < totalNeeded)
+                    {
+                        var read = await securedStream.ReadAsync(
+                            readBuf.AsMemory(buffered, readBuf.Length - buffered),
+                            cancellationToken).ConfigureAwait(false);
+
+                        if (read == 0)
+                            throw new ProtocolViolationException($"V2 stream ended prematurely: expected {payloadBytes} bytes");
+
+                        buffered += read;
+                    }
+
+                    var payloadOffset = consumed + ConstantsV2.FrameHeaderSize;
+                    if (!TryValidateV2Frame(readBuf, payloadOffset, payloadBytes, messageCount, out var firstQueueLen, out var allSameQueue, out var validationError))
+                    {
+                        Logger.ProtocolReadMessagesError(new FormatException(validationError));
+                        await WriteSingleAckAsync(securedStream, ackBuf, seqId, ConstantsV2.StatusSerializationFailure, cancellationToken).ConfigureAwait(false);
+                        throw new ProtocolViolationException("Failed to parse V2 wire format: " + validationError);
+                    }
+
+                    var firstQueueOffset = payloadOffset + MessageFormatV2.HeaderSize;
+                    frames[0] = new RawV2FrameSlice(readBuf, payloadOffset, payloadBytes, messageCount);
+                    seqIds[0] = seqId;
+                    consumed += totalNeeded;
+                    var frameCount = 1;
+
+                    // 4. Opportunistically coalesce any additional COMPLETE frames already sitting in readBuf
+                    // (zero extra syscalls, zero added latency when only 1 frame is present!)
+                    while (frameCount < MaxCoalescedFrames && buffered - consumed >= ConstantsV2.FrameHeaderSize)
+                    {
+                        var nextMagic = BinaryPrimitives.ReadUInt16LittleEndian(readBuf.AsSpan(consumed + ConstantsV2.OffsetMagic));
+                        if (nextMagic != ConstantsV2.FrameMagic)
+                            break;
+
+                        var nextPayloadBytes = BinaryPrimitives.ReadInt32LittleEndian(readBuf.AsSpan(consumed + ConstantsV2.OffsetPayloadBytes));
+                        var nextMessageCount = BinaryPrimitives.ReadInt32LittleEndian(readBuf.AsSpan(consumed + ConstantsV2.OffsetMessageCount));
+                        if (nextPayloadBytes <= 0 || nextMessageCount <= 0 || nextMessageCount > 100_000)
+                            break;
+
+                        var nextTotalNeeded = ConstantsV2.FrameHeaderSize + nextPayloadBytes;
+                        if (buffered - consumed < nextTotalNeeded)
+                            break; // Incomplete frame — stop here and commit what we have
+
+                        var nextPayloadOffset = consumed + ConstantsV2.FrameHeaderSize;
+                        if (!TryValidateV2Frame(readBuf, nextPayloadOffset, nextPayloadBytes, nextMessageCount, out var nextQueueLen, out var nextSameQueue, out _))
+                            break; // Let next loop iteration send exact serialization failure ack
+
+                        if (allSameQueue)
+                        {
+                            allSameQueue = nextSameQueue
+                                && nextQueueLen == firstQueueLen
+                                && readBuf.AsSpan(firstQueueOffset, firstQueueLen)
+                                    .SequenceEqual(readBuf.AsSpan(nextPayloadOffset + MessageFormatV2.HeaderSize, nextQueueLen));
+                        }
+
+                        var nextSeqId = BinaryPrimitives.ReadInt32LittleEndian(readBuf.AsSpan(consumed + ConstantsV2.OffsetSequenceId));
+                        frames[frameCount] = new RawV2FrameSlice(readBuf, nextPayloadOffset, nextPayloadBytes, nextMessageCount);
+                        seqIds[frameCount] = nextSeqId;
+                        consumed += nextTotalNeeded;
+                        frameCount++;
+                    }
+
+                    // 5. Store all coalesced frames in ONE LMDB write transaction & send ONE coalesced ack WriteAsync
+                    var storedCoalesced = false;
                     try
                     {
-                        try
-                        {
-                            await securedStream.ReadExactlyAsync(payloadBuffer.AsMemory(0, payloadBytes), cancellationToken).ConfigureAwait(false);
-                        }
-                        catch (EndOfStreamException)
-                        {
-                            throw new ProtocolViolationException($"V2 stream ended prematurely: expected {payloadBytes} bytes");
-                        }
-
-                        var rawInfoBuffer = ArrayPool<RawMessageInfo>.Shared.Rent(messageCount);
-                        try
-                        {
-                            int splitCount;
-                            try
-                            {
-                                splitCount = MessageFormatV2.SplitRawMessages(payloadBuffer, 0, payloadBytes, messageCount, rawInfoBuffer);
-                            }
-                            catch (Exception ex)
-                            {
-                                Logger.ProtocolReadMessagesError(ex);
-                                await WriteAckAsync(securedStream, ackBuffer, seqId, ConstantsV2.StatusSerializationFailure, cancellationToken).ConfigureAwait(false);
-                                throw new ProtocolViolationException("Failed to parse V2 wire format: " + ex.Message);
-                            }
-
-                            try
-                            {
-                                store.StoreRawIncoming(rawInfoBuffer, splitCount, serializer);
-                            }
-                            catch (QueueDoesNotExistException)
-                            {
-                                await WriteAckAsync(securedStream, ackBuffer, seqId, ConstantsV2.StatusQueueDoesNotExist, cancellationToken).ConfigureAwait(false);
-                                // Keep connection alive for subsequent valid frames in pipelined/reused sessions
-                                continue;
-                            }
-                            catch (Exception ex)
-                            {
-                                Logger.ProtocolProcessingError(ex);
-                                await WriteAckAsync(securedStream, ackBuffer, seqId, ConstantsV2.StatusProcessingFailure, cancellationToken).ConfigureAwait(false);
-                                throw;
-                            }
-
-                            // Notify Queue receivers immediately (zero deserialization on network thread!)
-                            if (onQueueReceived is not null)
-                            {
-                                NotifyQueues(rawInfoBuffer, splitCount, onQueueReceived);
-                            }
-
-                            // Send 5-byte binary ack immediately
-                            if (!cancellationToken.IsCancellationRequested)
-                            {
-                                await WriteAckAsync(securedStream, ackBuffer, seqId, ConstantsV2.StatusReceived, cancellationToken).ConfigureAwait(false);
-                            }
-
-                            // Only deserialize if a caller explicitly passed a ChannelWriter<Message>
-                            if (receivedChannel is not null)
-                            {
-                                for (var i = 0; i < splitCount; i++)
-                                {
-                                    var msg = serializer.ToMessage(rawInfoBuffer[i].FullMessage.Span);
-                                    await receivedChannel.WriteAsync(msg, cancellationToken).ConfigureAwait(false);
-                                }
-                            }
-                        }
-                        finally
-                        {
-                            ArrayPool<RawMessageInfo>.Shared.Return(rawInfoBuffer, clearArray: true);
-                        }
+                        store.StoreRawIncomingV2Frames(frames.AsSpan(0, frameCount), serializer);
+                        storedCoalesced = true;
                     }
-                    finally
+                    catch (QueueDoesNotExistException) when (frameCount == 1)
                     {
-                        ArrayPool<byte>.Shared.Return(payloadBuffer);
+                        await WriteSingleAckAsync(securedStream, ackBuf, seqIds[0], ConstantsV2.StatusQueueDoesNotExist, cancellationToken).ConfigureAwait(false);
+                        ResetIfEmpty(ref buffered, ref consumed);
+                        continue;
                     }
+                    catch (Exception ex) when (frameCount == 1)
+                    {
+                        Logger.ProtocolProcessingError(ex);
+                        await WriteSingleAckAsync(securedStream, ackBuf, seqIds[0], ConstantsV2.StatusProcessingFailure, cancellationToken).ConfigureAwait(false);
+                        throw;
+                    }
+                    catch (Exception) when (frameCount > 1)
+                    {
+                        // Multi-frame failure fallback: replay each frame individually so valid frames commit
+                        // and the offending frame receives its exact per-frame status ack.
+                        await StoreFramesIndividuallyAsync(
+                            securedStream,
+                            ackBuf,
+                            frames,
+                            seqIds,
+                            frameCount,
+                            receivedChannel,
+                            onQueueReceived,
+                            cancellationToken).ConfigureAwait(false);
+                    }
+
+                    if (storedCoalesced)
+                    {
+                        if (onQueueReceived is not null)
+                        {
+                            if (allSameQueue)
+                            {
+                                var qSpan = readBuf.AsSpan(firstQueueOffset, firstQueueLen);
+                                var qName = _v2Serializer is not null
+                                    ? _v2Serializer.InternUtf8String(qSpan)
+                                    : Encoding.UTF8.GetString(qSpan);
+                                onQueueReceived(qName);
+                            }
+                            else
+                            {
+                                NotifyQueuesV2(frames.AsSpan(0, frameCount), onQueueReceived);
+                            }
+                        }
+
+                        if (!cancellationToken.IsCancellationRequested)
+                        {
+                            for (var f = 0; f < frameCount; f++)
+                            {
+                                var off = f * ConstantsV2.AckFrameSize;
+                                BinaryPrimitives.WriteInt32LittleEndian(ackBuf.AsSpan(off), seqIds[f]);
+                                ackBuf[off + 4] = ConstantsV2.StatusReceived;
+                            }
+                            await securedStream.WriteAsync(
+                                ackBuf.AsMemory(0, frameCount * ConstantsV2.AckFrameSize),
+                                cancellationToken).ConfigureAwait(false);
+                        }
+
+                        if (receivedChannel is not null)
+                        {
+                            await WriteFramesToChannelAsync(frames, frameCount, receivedChannel, cancellationToken).ConfigureAwait(false);
+                        }
+                    }
+
+                    ResetIfEmpty(ref buffered, ref consumed);
                 }
             }
             finally
             {
-                ArrayPool<byte>.Shared.Return(headerBuffer);
-                ArrayPool<byte>.Shared.Return(ackBuffer);
+                ArrayPool<byte>.Shared.Return(readBuf);
+                ArrayPool<byte>.Shared.Return(ackBuf);
             }
         }
         finally
@@ -167,46 +268,227 @@ public sealed class ReceivingProtocol(
         return results;
     }
 
-    private static async ValueTask WriteAckAsync(Stream stream, byte[] ackBuffer, int seqId, byte status, CancellationToken ct)
+    private async ValueTask StoreFramesIndividuallyAsync(
+        Stream securedStream,
+        byte[] ackBuf,
+        RawV2FrameSlice[] frames,
+        int[] seqIds,
+        int frameCount,
+        ChannelWriter<Message>? receivedChannel,
+        Action<string>? onQueueReceived,
+        CancellationToken cancellationToken)
+    {
+        for (var f = 0; f < frameCount; f++)
+        {
+            try
+            {
+                store.StoreRawIncomingV2Frames(frames.AsSpan(f, 1), serializer);
+            }
+            catch (QueueDoesNotExistException)
+            {
+                await WriteSingleAckAsync(securedStream, ackBuf, seqIds[f], ConstantsV2.StatusQueueDoesNotExist, cancellationToken).ConfigureAwait(false);
+                continue;
+            }
+            catch (Exception ex)
+            {
+                Logger.ProtocolProcessingError(ex);
+                await WriteSingleAckAsync(securedStream, ackBuf, seqIds[f], ConstantsV2.StatusProcessingFailure, cancellationToken).ConfigureAwait(false);
+                throw;
+            }
+
+            if (onQueueReceived is not null)
+                NotifyQueuesV2(frames.AsSpan(f, 1), onQueueReceived);
+
+            if (!cancellationToken.IsCancellationRequested)
+                await WriteSingleAckAsync(securedStream, ackBuf, seqIds[f], ConstantsV2.StatusReceived, cancellationToken).ConfigureAwait(false);
+
+            if (receivedChannel is not null)
+                await WriteSingleFrameToChannelAsync(frames[f], receivedChannel, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private async ValueTask WriteFramesToChannelAsync(
+        RawV2FrameSlice[] frames,
+        int frameCount,
+        ChannelWriter<Message> receivedChannel,
+        CancellationToken cancellationToken)
+    {
+        for (var f = 0; f < frameCount; f++)
+        {
+            await WriteSingleFrameToChannelAsync(frames[f], receivedChannel, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private async ValueTask WriteSingleFrameToChannelAsync(
+        RawV2FrameSlice frame,
+        ChannelWriter<Message> receivedChannel,
+        CancellationToken cancellationToken)
+    {
+        var pos = 0;
+        for (var m = 0; m < frame.MessageCount; m++)
+        {
+            var totalLen = BinaryPrimitives.ReadInt32LittleEndian(frame.Buffer.AsSpan(frame.Offset + pos));
+            var msg = serializer.ToMessage(frame.Buffer.AsSpan(frame.Offset + pos, totalLen));
+            await receivedChannel.WriteAsync(msg, cancellationToken).ConfigureAwait(false);
+            pos += totalLen;
+        }
+    }
+
+    private void NotifyQueuesV2(ReadOnlySpan<RawV2FrameSlice> frames, Action<string> onQueueReceived)
+    {
+        Span<byte> lastQueueBuf = stackalloc byte[128];
+        var lastQueueLen = -1;
+
+        for (var f = 0; f < frames.Length; f++)
+        {
+            var frame = frames[f];
+            var span = frame.Span;
+            var pos = 0;
+            for (var m = 0; m < frame.MessageCount; m++)
+            {
+                var totalLen = BitConverter.IsLittleEndian
+                    ? Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref MemoryMarshal.GetReference(span), pos))
+                    : BinaryPrimitives.ReadInt32LittleEndian(span.Slice(pos));
+                var queueLen = BitConverter.IsLittleEndian
+                    ? Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref MemoryMarshal.GetReference(span), pos + MessageFormatV2.OffsetQueueByteLen))
+                    : BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(pos + MessageFormatV2.OffsetQueueByteLen));
+
+                var queueSpan = span.Slice(pos + MessageFormatV2.HeaderSize, queueLen);
+                if (lastQueueLen != queueLen
+                    || queueLen > lastQueueBuf.Length
+                    || !queueSpan.SequenceEqual(lastQueueBuf[..lastQueueLen]))
+                {
+                    var queueName = _v2Serializer is not null
+                        ? _v2Serializer.InternUtf8String(queueSpan)
+                        : Encoding.UTF8.GetString(queueSpan);
+                    onQueueReceived(queueName);
+
+                    if (queueLen <= lastQueueBuf.Length)
+                    {
+                        queueSpan.CopyTo(lastQueueBuf);
+                        lastQueueLen = queueLen;
+                    }
+                    else
+                    {
+                        lastQueueLen = -1;
+                    }
+                }
+
+                pos += totalLen;
+            }
+        }
+    }
+
+    private static bool TryValidateV2Frame(
+        byte[] buffer,
+        int offset,
+        int length,
+        int messageCount,
+        out int firstQueueLen,
+        out bool allSameQueue,
+        out string? error)
+    {
+        var span = buffer.AsSpan(offset, length);
+        ref var baseRef = ref MemoryMarshal.GetReference(span);
+        var pos = 0;
+        firstQueueLen = 0;
+        allSameQueue = true;
+        ReadOnlySpan<byte> firstQueueSpan = default;
+
+        for (var i = 0; i < messageCount; i++)
+        {
+            if (pos + MessageFormatV2.HeaderSize > length)
+            {
+                error = $"Truncated V2 message header at index {i}";
+                return false;
+            }
+
+            int totalLen;
+            ushort flags;
+            ushort queueLen;
+            if (BitConverter.IsLittleEndian)
+            {
+                totalLen = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref baseRef, pos + MessageFormatV2.OffsetTotalLength));
+                flags = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref baseRef, pos + MessageFormatV2.OffsetFlags));
+                queueLen = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref baseRef, pos + MessageFormatV2.OffsetQueueByteLen));
+            }
+            else
+            {
+                var msgSpan = span.Slice(pos);
+                totalLen = BinaryPrimitives.ReadInt32LittleEndian(msgSpan.Slice(MessageFormatV2.OffsetTotalLength));
+                flags = BinaryPrimitives.ReadUInt16LittleEndian(msgSpan.Slice(MessageFormatV2.OffsetFlags));
+                queueLen = BinaryPrimitives.ReadUInt16LittleEndian(msgSpan.Slice(MessageFormatV2.OffsetQueueByteLen));
+            }
+
+            if (totalLen < MessageFormatV2.HeaderSize || pos + totalLen > length)
+            {
+                error = $"Invalid V2 message length {totalLen} at index {i}";
+                return false;
+            }
+
+            if ((flags & MessageFormatV2.VersionMask) != MessageFormatV2.Version2)
+            {
+                error = $"Invalid V2 format version at index {i}";
+                return false;
+            }
+
+            if (MessageFormatV2.HeaderSize + queueLen > totalLen)
+            {
+                error = $"Invalid V2 queue length {queueLen} at index {i}";
+                return false;
+            }
+
+            if (i == 0)
+            {
+                firstQueueLen = queueLen;
+                firstQueueSpan = span.Slice(pos + MessageFormatV2.HeaderSize, queueLen);
+            }
+            else if (allSameQueue)
+            {
+                if (queueLen != firstQueueLen || !span.Slice(pos + MessageFormatV2.HeaderSize, queueLen).SequenceEqual(firstQueueSpan))
+                    allSameQueue = false;
+            }
+
+            pos += totalLen;
+        }
+
+        if (pos != length)
+        {
+            error = $"Trailing bytes after V2 frame: expected {length}, consumed {pos}";
+            return false;
+        }
+
+        error = null;
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void CompactBuffer(byte[] buffer, ref int buffered, ref int consumed)
+    {
+        if (consumed == 0)
+            return;
+
+        var rem = buffered - consumed;
+        if (rem > 0)
+            Buffer.BlockCopy(buffer, consumed, buffer, 0, rem);
+        buffered = rem;
+        consumed = 0;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ResetIfEmpty(ref int buffered, ref int consumed)
+    {
+        if (consumed == buffered)
+        {
+            consumed = 0;
+            buffered = 0;
+        }
+    }
+
+    private static async ValueTask WriteSingleAckAsync(Stream stream, byte[] ackBuffer, int seqId, byte status, CancellationToken ct)
     {
         BinaryPrimitives.WriteInt32LittleEndian(ackBuffer, seqId);
         ackBuffer[4] = status;
         await stream.WriteAsync(ackBuffer.AsMemory(0, ConstantsV2.AckFrameSize), ct).ConfigureAwait(false);
-    }
-
-    private static void NotifyQueues(RawMessageInfo[] rawInfoBuffer, int messageCount, Action<string> onQueueReceived)
-    {
-        if (messageCount == 0)
-            return;
-
-        var firstQueue = rawInfoBuffer[0].QueueNameBytes.Span;
-        onQueueReceived(Encoding.UTF8.GetString(firstQueue));
-
-        for (var i = 1; i < messageCount; i++)
-        {
-            var queueSpan = rawInfoBuffer[i].QueueNameBytes.Span;
-            if (!queueSpan.SequenceEqual(firstQueue))
-            {
-                onQueueReceived(Encoding.UTF8.GetString(queueSpan));
-                firstQueue = queueSpan;
-            }
-        }
-    }
-
-    private static async ValueTask<bool> ReadExactOrEofAsync(Stream stream, Memory<byte> buffer, CancellationToken cancellationToken)
-    {
-        var totalRead = 0;
-        while (totalRead < buffer.Length)
-        {
-            var read = await stream.ReadAsync(buffer[totalRead..], cancellationToken).ConfigureAwait(false);
-            if (read == 0)
-            {
-                if (totalRead == 0)
-                    return false;
-                throw new ProtocolViolationException("V2 connection closed mid-header");
-            }
-            totalRead += read;
-        }
-        return true;
     }
 }

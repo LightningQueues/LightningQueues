@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
@@ -253,13 +254,20 @@ public class Sender : IDisposable
 
     public Channel<OutgoingMessageFailure> FailedToSend() => _failedToSend;
 
-    public async ValueTask StartSendingAsync(IMessageStore messageStore, int batchSize = 500, TimeSpan pollInterval = default, CancellationToken cancellationToken = default)
+    public async ValueTask StartSendingAsync(IMessageStore messageStore, int batchSize = 1000, TimeSpan pollInterval = default, CancellationToken cancellationToken = default)
     {
         pollInterval = pollInterval == default ? TimeSpan.FromMilliseconds(200) : pollInterval;
         var frameHeaderSize = _protocol.FrameHeaderSize;
         var v2Protocol = _protocol as Protocol.V2.SendingProtocol;
         var groups = new List<PooledOutgoingGroup>(4);
         var lastKey = new byte[16];
+        var targetDestBuf = new byte[256];
+        var targetQueueBuf = new byte[128];
+
+        using var singleTimeoutCts = new CancellationTokenSource();
+        using var singleShutdownReg = cancellationToken.UnsafeRegister(
+            static state => ((CancellationTokenSource)state!).Cancel(),
+            singleTimeoutCts);
 
         while (!cancellationToken.IsCancellationRequested)
         {
@@ -274,7 +282,8 @@ public class Sender : IDisposable
                     _maxBatchBytes,
                     frameHeaderSize,
                     ReadOnlySpan<byte>.Empty,
-                    lastKey);
+                    lastKey,
+                    out var hasMore);
 
                 if (readCount == 0)
                 {
@@ -282,41 +291,76 @@ public class Sender : IDisposable
                     continue;
                 }
 
-                // V2 Pipelined fast path: when draining a full batch to a single route, overlap LMDB reads,
-                // network writes, and async 5-byte ack deletes over one persistent connection.
+                // V2 Pipelined fast path: when additional outgoing batches remain for a single route, overlap LMDB reads,
+                // network writes, and coalesced binary ack deletes over one persistent connection.
                 if (v2Protocol is not null
                     && _maxInFlightBatches > 1
                     && groups.Count == 1
-                    && (readCount >= batchSize || groups[0].PayloadBytes >= _maxBatchBytes))
+                    && hasMore)
                 {
                     var firstGroup = groups[0];
                     groups.Clear();
-                    await SendPipelinedV2Async(v2Protocol, messageStore, firstGroup, lastKey, batchSize, cancellationToken).ConfigureAwait(false);
+                    if (targetDestBuf.Length < firstGroup.DestinationUtf8Length)
+                        targetDestBuf = new byte[firstGroup.DestinationUtf8Length];
+                    if (targetQueueBuf.Length < firstGroup.QueueUtf8Length)
+                        targetQueueBuf = new byte[firstGroup.QueueUtf8Length];
+
+                    await SendPipelinedV2Async(
+                        v2Protocol,
+                        messageStore,
+                        firstGroup,
+                        lastKey,
+                        targetDestBuf,
+                        targetQueueBuf,
+                        batchSize,
+                        cancellationToken).ConfigureAwait(false);
                     continue;
                 }
 
-                using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                linked.CancelAfter(_sendTimeout);
-
-                if (groups.Count == 1)
+                // Reuse CTS if uncancelled; recreate only if a previous operation timed out
+                CancellationToken sendToken;
+                CancellationTokenSource? fallbackTimeoutCts = null;
+                if (!singleTimeoutCts.IsCancellationRequested)
                 {
-                    var group = groups[0];
-                    groups.Clear();
-                    try
-                    {
-                        var endpointInfo = GetOrAddEndpointInfo(group.DestinationUtf8);
-                        await SendPooledGroupAsync(endpointInfo, group, linked.Token, cancellationToken).ConfigureAwait(false);
-                    }
-                    finally
-                    {
-                        group.Dispose();
-                    }
+                    singleTimeoutCts.CancelAfter(_sendTimeout);
+                    sendToken = singleTimeoutCts.Token;
                 }
                 else
                 {
-                    // Dispatch distinct endpoints concurrently while preserving per-endpoint ordering
-                    await SendMultipleGroupsAsync(groups, linked.Token, cancellationToken).ConfigureAwait(false);
-                    groups.Clear();
+                    fallbackTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    fallbackTimeoutCts.CancelAfter(_sendTimeout);
+                    sendToken = fallbackTimeoutCts.Token;
+                }
+
+                try
+                {
+                    if (groups.Count == 1)
+                    {
+                        var group = groups[0];
+                        groups.Clear();
+                        try
+                        {
+                            var endpointInfo = GetOrAddEndpointInfo(group.DestinationUtf8);
+                            await SendPooledGroupAsync(endpointInfo, group, sendToken, cancellationToken).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            group.Dispose();
+                        }
+                    }
+                    else
+                    {
+                        // Dispatch distinct endpoints concurrently while preserving per-endpoint ordering
+                        await SendMultipleGroupsAsync(groups, sendToken, cancellationToken).ConfigureAwait(false);
+                        groups.Clear();
+                    }
+                }
+                finally
+                {
+                    if (fallbackTimeoutCts is not null)
+                        fallbackTimeoutCts.Dispose();
+                    else if (!singleTimeoutCts.IsCancellationRequested)
+                        singleTimeoutCts.CancelAfter(Timeout.Infinite);
                 }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -406,13 +450,17 @@ public class Sender : IDisposable
         IMessageStore messageStore,
         PooledOutgoingGroup firstGroup,
         byte[] lastKey,
+        byte[] targetDestBuf,
+        byte[] targetQueueBuf,
         int batchSize,
         CancellationToken shutdownToken)
     {
         var endpointInfo = GetOrAddEndpointInfo(firstGroup.DestinationUtf8);
         var uri = endpointInfo.Uri;
-        var targetDest = firstGroup.DestinationUtf8.ToArray();
-        var targetQueue = firstGroup.QueueUtf8.ToArray();
+        var targetDestLen = firstGroup.DestinationUtf8Length;
+        var targetQueueLen = firstGroup.QueueUtf8Length;
+        firstGroup.DestinationUtf8.CopyTo(targetDestBuf);
+        firstGroup.QueueUtf8.CopyTo(targetQueueBuf);
 
         PooledTcpClient? pooledClient = null;
         var reused = false;
@@ -450,40 +498,135 @@ public class Sender : IDisposable
             var stream = pooledClient.Stream;
             var connectionHealthy = true;
 
-            // Concurrent ack reader: reads 5-byte binary acks and deletes confirmed batches from LMDB outgoing
+            // Concurrent buffered ack reader: reads 1..K coalesced 5-byte binary acks in a single syscall
+            // and deletes all confirmed batches in ONE LMDB write transaction (and 1 fsync in durable mode!).
             var ackReaderTask = Task.Run(async () =>
             {
-                var ackBuf = ArrayPool<byte>.Shared.Rent(ConstantsV2.AckFrameSize);
+                const int ackBufSize = ConstantsV2.AckFrameSize * 32;
+                var ackBuf = ArrayPool<byte>.Shared.Rent(ackBufSize);
+                var buffered = 0;
+                var consumed = 0;
+                var ackedGroups = new List<PooledOutgoingGroup>(_maxInFlightBatches);
+                var ackedIdBatches = new ReadOnlyMemory<byte>[_maxInFlightBatches];
+
+                using var ackTimeoutCts = new CancellationTokenSource();
+                using var ackPipeReg = pipeCts.Token.UnsafeRegister(
+                    static state => ((CancellationTokenSource)state!).Cancel(),
+                    ackTimeoutCts);
+
                 try
                 {
-                    await foreach (var (expectedSeqId, group) in inFlight.Reader.ReadAllAsync(pipeCts.Token).ConfigureAwait(false))
+                    while (await inFlight.Reader.WaitToReadAsync(pipeCts.Token).ConfigureAwait(false))
                     {
-                        try
+                        while (inFlight.Reader.TryRead(out var firstItem))
                         {
-                            using var ackTimeout = CancellationTokenSource.CreateLinkedTokenSource(pipeCts.Token);
-                            ackTimeout.CancelAfter(_sendTimeout);
+                            ackedGroups.Clear();
+                            var ackedCount = 0;
+                            var currentItem = firstItem;
+                            var processingBatch = true;
 
-                            var (ackSeqId, status) = await Protocol.V2.SendingProtocol.ReadPipelinedAckAsync(stream, ackBuf, ackTimeout.Token).ConfigureAwait(false);
-                            if (ackSeqId != expectedSeqId)
-                                throw new ProtocolViolationException($"V2 ack sequence mismatch: expected {expectedSeqId}, got {ackSeqId}");
+                            try
+                            {
+                                while (processingBatch)
+                                {
+                                    // Ensure at least 5 bytes (1 ack) are buffered; single ReadAsync pulls all ready coalesced acks
+                                    while (buffered - consumed < ConstantsV2.AckFrameSize)
+                                    {
+                                        if (consumed > 0)
+                                        {
+                                            var rem = buffered - consumed;
+                                            if (rem > 0)
+                                                Buffer.BlockCopy(ackBuf, consumed, ackBuf, 0, rem);
+                                            buffered = rem;
+                                            consumed = 0;
+                                        }
 
-                            if (status == ConstantsV2.StatusReceived)
-                            {
-                                messageStore.SuccessfullySentByFlatIds(group.FlatMessageIds, group.MessageCount);
+                                        ackTimeoutCts.CancelAfter(_sendTimeout);
+                                        int read;
+                                        try
+                                        {
+                                            read = await stream.ReadAsync(ackBuf.AsMemory(buffered, ackBufSize - buffered), ackTimeoutCts.Token).ConfigureAwait(false);
+                                        }
+                                        finally
+                                        {
+                                            if (!ackTimeoutCts.IsCancellationRequested)
+                                                ackTimeoutCts.CancelAfter(Timeout.Infinite);
+                                        }
+
+                                        if (read == 0)
+                                            throw new ProtocolViolationException("Connection closed before V2 ack was received");
+                                        buffered += read;
+                                    }
+
+                                    var ackSeqId = BinaryPrimitives.ReadInt32LittleEndian(ackBuf.AsSpan(consumed));
+                                    var status = ackBuf[consumed + 4];
+                                    consumed += ConstantsV2.AckFrameSize;
+
+                                    if (ackSeqId != currentItem.SeqId)
+                                    {
+                                        currentItem.Group.Dispose();
+                                        throw new ProtocolViolationException($"V2 ack sequence mismatch: expected {currentItem.SeqId}, got {ackSeqId}");
+                                    }
+
+                                    if (status == ConstantsV2.StatusReceived)
+                                    {
+                                        ackedGroups.Add(currentItem.Group);
+                                        if (ackedCount < ackedIdBatches.Length)
+                                            ackedIdBatches[ackedCount] = currentItem.Group.FlatMessageIdsMemory;
+                                        ackedCount++;
+
+                                        // Opportunistically coalesce any additional acks ALREADY present in ackBuf
+                                        if (buffered - consumed >= ConstantsV2.AckFrameSize
+                                            && ackedCount < ackedIdBatches.Length
+                                            && inFlight.Reader.TryRead(out var nextItem))
+                                        {
+                                            currentItem = nextItem;
+                                            continue;
+                                        }
+                                        processingBatch = false;
+                                    }
+                                    else
+                                    {
+                                        // Flush any already-confirmed batches before handling this error ack
+                                        FlushAckedGroups(messageStore, ackedGroups, ackedIdBatches, ackedCount);
+                                        ackedCount = 0;
+                                        ackedGroups.Clear();
+
+                                        try
+                                        {
+                                            if (status == ConstantsV2.StatusQueueDoesNotExist)
+                                            {
+                                                _logger.SenderQueueDoesNotExistError(uri, new QueueDoesNotExistException("Destination queue does not exist."));
+                                                await RecordFailureAsync(currentItem.Group, shouldRetry: true, splitByQueue: true, shutdownToken).ConfigureAwait(false);
+                                            }
+                                            else
+                                            {
+                                                Protocol.V2.SendingProtocol.ThrowIfAckError(status);
+                                            }
+                                        }
+                                        finally
+                                        {
+                                            currentItem.Group.Dispose();
+                                        }
+
+                                        processingBatch = false;
+                                    }
+                                }
+
+                                if (ackedCount > 0)
+                                {
+                                    FlushAckedGroups(messageStore, ackedGroups, ackedIdBatches, ackedCount);
+                                    ackedGroups.Clear();
+                                }
                             }
-                            else if (status == ConstantsV2.StatusQueueDoesNotExist)
+                            catch
                             {
-                                _logger.SenderQueueDoesNotExistError(uri, new QueueDoesNotExistException("Destination queue does not exist."));
-                                await RecordFailureAsync(group, shouldRetry: true, splitByQueue: true, shutdownToken).ConfigureAwait(false);
+                                // Dispose any acked-but-unflushed groups on unexpected exception
+                                for (var i = 0; i < ackedGroups.Count; i++)
+                                    ackedGroups[i].Dispose();
+                                ackedGroups.Clear();
+                                throw;
                             }
-                            else
-                            {
-                                Protocol.V2.SendingProtocol.ThrowIfAckError(status);
-                            }
-                        }
-                        finally
-                        {
-                            group.Dispose();
                         }
                     }
                 }
@@ -507,6 +650,10 @@ public class Sender : IDisposable
 
             // Writer loop: keep streaming subsequent batches for the same route while backlog exists
             var nextGroups = new List<PooledOutgoingGroup>(2);
+            using var writeTimeoutCts = new CancellationTokenSource();
+            using var writePipeReg = pipeCts.Token.UnsafeRegister(
+                static state => ((CancellationTokenSource)state!).Cancel(),
+                writeTimeoutCts);
             try
             {
                 while (!pipeCts.IsCancellationRequested)
@@ -518,12 +665,14 @@ public class Sender : IDisposable
                         _maxBatchBytes,
                         ConstantsV2.FrameHeaderSize,
                         lastKey,
-                        lastKey);
+                        lastKey,
+                        out var hasMore);
 
                     if (nextCount == 0)
                         break;
 
-                    if (nextGroups.Count != 1 || !nextGroups[0].MatchesRoute(targetDest, targetQueue))
+                    if (nextGroups.Count != 1
+                        || !nextGroups[0].MatchesRoute(targetDestBuf.AsSpan(0, targetDestLen), targetQueueBuf.AsSpan(0, targetQueueLen)))
                     {
                         for (var i = 0; i < nextGroups.Count; i++)
                             nextGroups[i].Dispose();
@@ -542,10 +691,18 @@ public class Sender : IDisposable
                             break;
                         }
 
-                        using var writeTimeout = CancellationTokenSource.CreateLinkedTokenSource(pipeCts.Token);
-                        writeTimeout.CancelAfter(_sendTimeout);
+                        writeTimeoutCts.CancelAfter(_sendTimeout);
+                        int seqId;
+                        try
+                        {
+                            seqId = await v2Protocol.WritePipelinedFrameAsync(stream, nextGroup, writeTimeoutCts.Token).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            if (!writeTimeoutCts.IsCancellationRequested)
+                                writeTimeoutCts.CancelAfter(Timeout.Infinite);
+                        }
 
-                        var seqId = await v2Protocol.WritePipelinedFrameAsync(stream, nextGroup, writeTimeout.Token).ConfigureAwait(false);
                         inFlight.Writer.TryWrite((seqId, nextGroup));
                         nextGroup = null!; // Ownership transferred
                     }
@@ -557,7 +714,7 @@ public class Sender : IDisposable
                         break;
                     }
 
-                    if (nextCount < batchSize)
+                    if (!hasMore)
                         break;
                 }
             }
@@ -589,6 +746,34 @@ public class Sender : IDisposable
         {
             firstGroup?.Dispose();
             pooledClient?.Dispose();
+        }
+    }
+
+    private static void FlushAckedGroups(
+        IMessageStore messageStore,
+        List<PooledOutgoingGroup> ackedGroups,
+        ReadOnlyMemory<byte>[] ackedIdBatches,
+        int ackedCount)
+    {
+        if (ackedCount <= 0)
+            return;
+
+        try
+        {
+            if (ackedCount == 1)
+            {
+                var g = ackedGroups[0];
+                messageStore.SuccessfullySentByFlatIds(g.FlatMessageIds, g.MessageCount);
+            }
+            else
+            {
+                messageStore.SuccessfullySentByFlatIdBatches(ackedIdBatches.AsSpan(0, ackedCount));
+            }
+        }
+        finally
+        {
+            for (var i = 0; i < ackedGroups.Count; i++)
+                ackedGroups[i].Dispose();
         }
     }
 
