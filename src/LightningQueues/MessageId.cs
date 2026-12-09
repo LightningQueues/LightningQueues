@@ -1,5 +1,6 @@
 using System;
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
 using System.Threading;
 
 namespace LightningQueues;
@@ -16,10 +17,20 @@ namespace LightningQueues;
 /// </remarks>
 public readonly record struct MessageId
 {
+    private const int CounterBlockSize = 64;
     private static readonly Guid InstanceId = GenerateGuidComb();
     private static readonly long BaseDateTicks = new DateTime(1900, 1, 1).Ticks;
     private static long _lastTimestamp;
     private static int _counter;
+
+    // Thread-local reserved counter slice eliminates cross-core Interlocked cache-line bouncing
+    // under multi-producer load while keeping wall-clock timestamps accurate and per-thread keys strictly ascending.
+    [ThreadStatic]
+    private static long _tlsTimestamp;
+    [ThreadStatic]
+    private static int _tlsNextCounter;
+    [ThreadStatic]
+    private static int _tlsCounterLimit;
     
     /// <summary>
     /// Gets the instance identifier that indicates which queue process generated this message.
@@ -47,6 +58,7 @@ public readonly record struct MessageId
     /// The generated MessageId uses the COMB algorithm for the message identifier part,
     /// which embeds timestamp information for better database performance.
     /// </remarks>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static MessageId GenerateRandom()
     {
         return new MessageId
@@ -61,58 +73,30 @@ public readonly record struct MessageId
     /// </summary>
     /// <returns>A GUID with embedded timestamp information at the beginning.</returns>
     /// <remarks>
-    /// The COMB algorithm creates GUIDs that are both unique and chronologically sortable.
-    /// This method embeds the current date and time into the FIRST bytes of the GUID,
-    /// which enables LMDB's MDB_APPEND optimization for sequential key inserts.
-    ///
     /// Byte layout (big-endian for correct lexicographic sort):
     /// - Bytes 0-1: Days since 1900-01-01 (big-endian)
     /// - Bytes 2-5: Milliseconds of day (big-endian)
     /// - Bytes 6-7: Counter for strict ordering within same millisecond (big-endian)
     /// - Bytes 8-15: Random bytes for uniqueness
-    ///
-    /// This ordering ensures that newer messages have keys that sort AFTER older messages
-    /// when using LMDB's default lexicographic byte comparison. The counter guarantees
-    /// strict ascending order even when multiple IDs are generated within the same millisecond.
     /// </remarks>
     private static Guid GenerateGuidComb()
     {
         var nowTicks = DateTime.UtcNow.Ticks;
-        Span<byte> guidArray = stackalloc byte[16];
-
-        // Get days and milliseconds since 1900-01-01 using fast integer arithmetic
         var days = (ushort)((nowTicks - BaseDateTicks) / TimeSpan.TicksPerDay);
         var msecs = (uint)((nowTicks % TimeSpan.TicksPerDay) / TimeSpan.TicksPerMillisecond);
-
-        // Combine days and msecs into a single timestamp for atomic comparison
         var timestamp = ((long)days << 32) | msecs;
 
-        // Get a counter value that ensures strict ascending order
         int counter;
-        while (true)
+        if (timestamp == _tlsTimestamp && _tlsNextCounter < _tlsCounterLimit)
         {
-            var lastTs = Interlocked.Read(ref _lastTimestamp);
-            if (timestamp > lastTs)
-            {
-                if (Interlocked.CompareExchange(ref _lastTimestamp, timestamp, lastTs) == lastTs)
-                {
-                    Interlocked.Exchange(ref _counter, 0);
-                    counter = 0;
-                    break;
-                }
-            }
-            else
-            {
-                counter = Interlocked.Increment(ref _counter);
-                if (counter <= ushort.MaxValue)
-                    break;
-                Thread.SpinWait(1);
-                nowTicks = DateTime.UtcNow.Ticks;
-                days = (ushort)((nowTicks - BaseDateTicks) / TimeSpan.TicksPerDay);
-                msecs = (uint)((nowTicks % TimeSpan.TicksPerDay) / TimeSpan.TicksPerMillisecond);
-                timestamp = ((long)days << 32) | msecs;
-            }
+            counter = _tlsNextCounter++;
         }
+        else
+        {
+            counter = ReserveCounterBlock(ref timestamp, ref days, ref msecs);
+        }
+
+        Span<byte> guidArray = stackalloc byte[16];
 
         // Write days (0-1), milliseconds (2-5), and counter (6-7) in big-endian for lexicographic ordering
         BinaryPrimitives.WriteUInt16BigEndian(guidArray, days);
@@ -123,5 +107,47 @@ public readonly record struct MessageId
         BinaryPrimitives.WriteInt64LittleEndian(guidArray[8..], Random.Shared.NextInt64());
 
         return new Guid(guidArray);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int ReserveCounterBlock(ref long timestamp, ref ushort days, ref uint msecs)
+    {
+        while (true)
+        {
+            var lastTs = Volatile.Read(ref _lastTimestamp);
+            if (timestamp > lastTs)
+            {
+                if (Interlocked.CompareExchange(ref _lastTimestamp, timestamp, lastTs) == lastTs)
+                {
+                    Interlocked.Exchange(ref _counter, CounterBlockSize);
+                    _tlsTimestamp = timestamp;
+                    _tlsNextCounter = 1;
+                    _tlsCounterLimit = CounterBlockSize;
+                    return 0;
+                }
+            }
+            else
+            {
+                var blockEnd = Interlocked.Add(ref _counter, CounterBlockSize);
+                var blockStart = blockEnd - CounterBlockSize;
+                if (blockStart <= ushort.MaxValue)
+                {
+                    // Use the global monotonic timestamp in case of minor clock skew
+                    timestamp = lastTs;
+                    days = (ushort)(lastTs >> 32);
+                    msecs = (uint)lastTs;
+                    _tlsTimestamp = lastTs;
+                    _tlsNextCounter = blockStart + 1;
+                    _tlsCounterLimit = Math.Min(blockEnd, ushort.MaxValue + 1);
+                    return blockStart;
+                }
+
+                Thread.SpinWait(1);
+                var nowTicks = DateTime.UtcNow.Ticks;
+                days = (ushort)((nowTicks - BaseDateTicks) / TimeSpan.TicksPerDay);
+                msecs = (uint)((nowTicks % TimeSpan.TicksPerDay) / TimeSpan.TicksPerMillisecond);
+                timestamp = ((long)days << 32) | msecs;
+            }
+        }
     }
 }

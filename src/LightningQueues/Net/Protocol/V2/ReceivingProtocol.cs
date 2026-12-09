@@ -32,7 +32,7 @@ public sealed class ReceivingProtocol(
     Uri receivingUri,
     ILogger logger) : ProtocolBase(logger), IReceivingProtocol
 {
-    private const int InitialReadBufferSize = 256 * 1024;
+    private const int InitialReadBufferSize = 512 * 1024;
     private const int LargeReadBufferSize = 2 * 1024 * 1024;
     private const int MaxCoalescedFrames = 16;
 

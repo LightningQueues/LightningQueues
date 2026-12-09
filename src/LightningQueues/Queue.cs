@@ -152,6 +152,8 @@ public class Queue : IDisposable, IAsyncDisposable
             : null;
         var effectiveToken = linkedSource?.Token ?? _cancelOnDispose.Token;
 
+        var lmdbStore = Store as LmdbMessageStore;
+        uint cachedQueueDbi = 0;
         var pollInterval = TimeSpan.FromMilliseconds(pollIntervalInMilliseconds);
         var signal = GetOrCreateIncomingSignal(queueName);
         const int receiveBatchSize = 256;
@@ -189,6 +191,9 @@ public class Queue : IDisposable, IAsyncDisposable
 
                 if (readCount > 0)
                 {
+                    if (cachedQueueDbi == 0 && lmdbStore is not null)
+                        lmdbStore.TryGetQueueDbi(queueName, out cachedQueueDbi);
+
                     Buffer.BlockCopy(nextFirstKey, 0, prevFirstKey, 0, 16);
                     Buffer.BlockCopy(nextLastKey, 0, prevLastKey, 0, 16);
                     hasPrevBatch = true;
@@ -198,7 +203,7 @@ public class Queue : IDisposable, IAsyncDisposable
                         if (effectiveToken.IsCancellationRequested)
                             yield break;
 
-                        yield return new MessageContext(in batchBuffer[i], this);
+                        yield return new MessageContext(in batchBuffer[i], this, cachedQueueDbi);
                     }
 
                     if (readCount == receiveBatchSize)

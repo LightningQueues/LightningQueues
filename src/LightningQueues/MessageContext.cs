@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using LightningQueues.Storage.LMDB;
 
 namespace LightningQueues;
 
@@ -12,6 +13,7 @@ public class MessageContext : IQueueContext
 {
     private readonly Queue _queue;
     private readonly Message _message;
+    private readonly uint _queueDbi;
     private bool _successfullyReceived;
     private List<QueueAction>? _queueActions;
 
@@ -20,10 +22,12 @@ public class MessageContext : IQueueContext
     /// </summary>
     /// <param name="message">The message being processed.</param>
     /// <param name="queue">The queue containing the message.</param>
-    internal MessageContext(in Message message, Queue queue)
+    /// <param name="queueDbi">Optional cached LMDB database handle to avoid per-message queue lookups.</param>
+    internal MessageContext(in Message message, Queue queue, uint queueDbi = 0)
     {
         _message = message;
         _queue = queue;
+        _queueDbi = queueDbi;
     }
 
     /// <summary>
@@ -43,7 +47,12 @@ public class MessageContext : IQueueContext
         if (actions is null)
         {
             if (_successfullyReceived)
-                _queue.Store.SuccessfullyReceived(_message);
+            {
+                if (_queueDbi != 0 && _queue.Store is LmdbMessageStore lmdbStore)
+                    lmdbStore.SuccessfullyReceivedByDbi(_queueDbi, _message.Id.MessageIdentifier);
+                else
+                    _queue.Store.SuccessfullyReceived(_message);
+            }
             return;
         }
 

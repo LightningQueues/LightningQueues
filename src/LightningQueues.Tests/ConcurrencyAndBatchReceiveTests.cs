@@ -300,4 +300,106 @@ public class ConcurrencyAndBatchReceiveTests : TestBase
 
         store.PersistedOutgoing().Count().ShouldBe(threads * perThread);
     }
+
+    public async Task concurrent_successfully_received_group_commit_deletes_all_messages()
+    {
+        var serializer = new V2MessageSerializer();
+        using var env = LightningEnvironment();
+        using var store = new LmdbMessageStore(env, serializer);
+        store.CreateQueue("work");
+
+        const int threads = 6;
+        const int perThread = 80;
+        var allMessages = Enumerable.Range(0, threads * perThread)
+            .Select(i => Message.Create(data: BitConverter.GetBytes(i), queue: "work"))
+            .ToArray();
+        store.StoreIncoming(allMessages);
+
+        var tasks = Enumerable.Range(0, threads).Select(t => Task.Run(() =>
+        {
+            var start = t * perThread;
+            for (var i = 0; i < perThread; i++)
+                store.SuccessfullyReceived(allMessages[start + i]);
+        })).ToArray();
+
+        await Task.WhenAll(tasks);
+
+        store.PersistedIncoming("work").Any().ShouldBeFalse();
+    }
+
+    public void outgoing_generation_guarded_truncate_clears_and_preserves_concurrent_sends()
+    {
+        var serializer = new V2MessageSerializer();
+        using var env = LightningEnvironment();
+        using var store = new LmdbMessageStore(env, serializer);
+
+        // Case 1: Clean drain with matching generation triggers O(1) mdb_drop
+        var batch1 = Enumerable.Range(0, 64)
+            .Select(i => Message.Create(data: BitConverter.GetBytes(i), queue: "r", destinationUri: "lq.tcp://127.0.0.1:5050"))
+            .ToArray();
+        store.StoreOutgoing(batch1.AsSpan());
+
+        var gen1 = store.CaptureOutgoingWriteGeneration();
+        var flatIds1 = new byte[batch1.Length * 16];
+        for (var i = 0; i < batch1.Length; i++)
+            batch1[i].Id.MessageIdentifier.TryWriteBytes(flatIds1.AsSpan(i * 16, 16));
+
+        store.SuccessfullySentByFlatIdsFast(flatIds1, batch1.Length, gen1);
+        store.PersistedOutgoing().Any().ShouldBeFalse();
+
+        // Case 2: Concurrent StoreOutgoing bumps generation so newly sent message is preserved!
+        var batch2 = Enumerable.Range(100, 64)
+            .Select(i => Message.Create(data: BitConverter.GetBytes(i), queue: "r", destinationUri: "lq.tcp://127.0.0.1:5050"))
+            .ToArray();
+        store.StoreOutgoing(batch2.AsSpan());
+
+        var gen2 = store.CaptureOutgoingWriteGeneration();
+        var flatIds2 = new byte[batch2.Length * 16];
+        for (var i = 0; i < batch2.Length; i++)
+            batch2[i].Id.MessageIdentifier.TryWriteBytes(flatIds2.AsSpan(i * 16, 16));
+
+        var lateSend = Message.Create(data: BitConverter.GetBytes(9999), queue: "r", destinationUri: "lq.tcp://127.0.0.1:5050");
+        store.StoreOutgoing(lateSend);
+
+        store.SuccessfullySentByFlatIdsFast(flatIds2, batch2.Length, gen2);
+        var remaining = store.PersistedOutgoing().ToList();
+        remaining.Count.ShouldBe(1);
+        remaining[0].Id.ShouldBe(lateSend.Id);
+    }
+
+    public async Task message_id_generate_random_is_globally_unique_and_per_thread_ascending()
+    {
+        const int threads = 8;
+        const int perThread = 5000;
+        var results = new Guid[threads][];
+
+        var tasks = Enumerable.Range(0, threads).Select(t => Task.Run(() =>
+        {
+            var ids = new Guid[perThread];
+            Span<byte> prev = stackalloc byte[16];
+            Span<byte> curr = stackalloc byte[16];
+            for (var i = 0; i < perThread; i++)
+            {
+                var id = MessageId.GenerateRandom().MessageIdentifier;
+                ids[i] = id;
+                id.TryWriteBytes(curr);
+                if (i > 0)
+                {
+                    // Timestamp-first COMB bytes must sort strictly ascending per thread for MDB_APPEND
+                    curr.SequenceCompareTo(prev).ShouldBeGreaterThan(0);
+                }
+                curr.CopyTo(prev);
+            }
+            results[t] = ids;
+        })).ToArray();
+
+        await Task.WhenAll(tasks);
+
+        var allUnique = new HashSet<Guid>(threads * perThread);
+        foreach (var arr in results)
+            foreach (var g in arr)
+                allUnique.Add(g).ShouldBeTrue();
+
+        allUnique.Count.ShouldBe(threads * perThread);
+    }
 }

@@ -3,6 +3,8 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading;
 using LightningQueues.Serialization;
 using LightningQueues.Serialization.V2;
@@ -36,6 +38,7 @@ public sealed class PooledOutgoingGroup : IDisposable
     public int TotalFrameBytes => HeaderOffset + PayloadBytes;
     public int DestinationUtf8Length { get; private set; }
     public int QueueUtf8Length { get; private set; }
+    internal long OutgoingWriteGeneration { get; set; } = -1;
 
     public byte[] FrameBuffer => _frameBuffer ?? throw new ObjectDisposedException(nameof(PooledOutgoingGroup));
     public ReadOnlySpan<byte> DestinationUtf8 => _destinationUtf8.AsSpan(0, DestinationUtf8Length);
@@ -87,6 +90,7 @@ public sealed class PooledOutgoingGroup : IDisposable
         HeaderOffset = headerOffset;
         MessageCount = 0;
         PayloadBytes = 0;
+        OutgoingWriteGeneration = -1;
         DestinationUtf8Length = destinationUtf8.Length;
         QueueUtf8Length = queueUtf8.Length;
 
@@ -108,33 +112,61 @@ public sealed class PooledOutgoingGroup : IDisposable
     public bool MatchesRoute(ReadOnlySpan<byte> destinationUtf8, ReadOnlySpan<byte> queueUtf8)
         => DestinationUtf8.SequenceEqual(destinationUtf8) && QueueUtf8.SequenceEqual(queueUtf8);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void AppendRawMessage(ReadOnlySpan<byte> messageId16, ReadOnlySpan<byte> rawMessage)
     {
         var writePos = HeaderOffset + PayloadBytes;
-        var needed = writePos + rawMessage.Length;
-        if (needed > _frameBuffer!.Length)
+        var msgLen = rawMessage.Length;
+        var needed = writePos + msgLen;
+        var frameBuf = _frameBuffer!;
+        if (needed > frameBuf.Length)
         {
-            var newSize = Math.Max(_frameBuffer.Length * 2, needed);
-            var next = ArrayPool<byte>.Shared.Rent(newSize);
-            _frameBuffer.AsSpan(0, writePos).CopyTo(next);
-            ArrayPool<byte>.Shared.Return(_frameBuffer);
-            _frameBuffer = next;
+            frameBuf = GrowFrameBuffer(frameBuf, writePos, needed);
         }
 
-        rawMessage.CopyTo(_frameBuffer.AsSpan(writePos));
-        PayloadBytes += rawMessage.Length;
+        if (msgLen > 0)
+        {
+            Unsafe.CopyBlockUnaligned(
+                ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(frameBuf), writePos),
+                ref MemoryMarshal.GetReference(rawMessage),
+                (uint)msgLen);
+            PayloadBytes += msgLen;
+        }
 
         var idPos = MessageCount * 16;
-        if (idPos + 16 > _flatMessageIds!.Length)
+        var idBuf = _flatMessageIds!;
+        if (idPos + 16 > idBuf.Length)
         {
-            var nextIds = ArrayPool<byte>.Shared.Rent(_flatMessageIds.Length * 2);
-            _flatMessageIds.AsSpan(0, idPos).CopyTo(nextIds);
-            ArrayPool<byte>.Shared.Return(_flatMessageIds);
-            _flatMessageIds = nextIds;
+            idBuf = GrowIdBuffer(idBuf, idPos);
         }
-        messageId16.CopyTo(_flatMessageIds.AsSpan(idPos, 16));
+
+        Unsafe.CopyBlockUnaligned(
+            ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(idBuf), idPos),
+            ref MemoryMarshal.GetReference(messageId16),
+            16u);
 
         MessageCount++;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private byte[] GrowFrameBuffer(byte[] current, int usedBytes, int needed)
+    {
+        var newSize = Math.Max(current.Length * 2, needed);
+        var next = ArrayPool<byte>.Shared.Rent(newSize);
+        current.AsSpan(0, usedBytes).CopyTo(next);
+        ArrayPool<byte>.Shared.Return(current);
+        _frameBuffer = next;
+        return next;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private byte[] GrowIdBuffer(byte[] current, int usedBytes)
+    {
+        var nextIds = ArrayPool<byte>.Shared.Rent(current.Length * 2);
+        current.AsSpan(0, usedBytes).CopyTo(nextIds);
+        ArrayPool<byte>.Shared.Return(current);
+        _flatMessageIds = nextIds;
+        return nextIds;
     }
 
     /// <summary>

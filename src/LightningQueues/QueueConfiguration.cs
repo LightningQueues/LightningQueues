@@ -30,7 +30,7 @@ public class QueueConfiguration
     private ILogger? _logger;
     private TimeSpan _timeoutBatchAfter;
     private int _senderBatchSize = 1000;
-    private int _maxBatchBytes = 1024 * 1024;
+    private int _maxBatchBytes = 256 * 1024;
     private int _maxInFlightBatches = 8;
 
     /// <summary>
@@ -59,7 +59,7 @@ public class QueueConfiguration
     /// <summary>
     /// Configures sender batch limits (maximum messages and maximum payload bytes per wire frame).
     /// </summary>
-    public QueueConfiguration WithSenderBatchSize(int maxMessages, int maxBytes = 1024 * 1024)
+    public QueueConfiguration WithSenderBatchSize(int maxMessages, int maxBytes = 256 * 1024)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(maxMessages, 1);
         ArgumentOutOfRangeException.ThrowIfLessThan(maxBytes, 256);

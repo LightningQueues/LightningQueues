@@ -23,6 +23,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="LightningQueues.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <PackageReference Include="LightningDB" Version="0.24.0" />
   </ItemGroup>
 

@@ -80,7 +80,8 @@ public class LmdbStorageOptions
         EnvironmentFlags = EnvironmentOpenFlags.NoThreadLocalStorage |
                           EnvironmentOpenFlags.MapAsync |
                           EnvironmentOpenFlags.NoSync |
-                          EnvironmentOpenFlags.WriteMap
+                          EnvironmentOpenFlags.WriteMap |
+                          EnvironmentOpenFlags.NoMemoryInitialization
     };
 
     /// <summary>
@@ -105,12 +106,14 @@ public class LmdbStorageOptions
         EnvironmentFlags = EnvironmentOpenFlags.NoThreadLocalStorage |
                           EnvironmentOpenFlags.MapAsync |
                           EnvironmentOpenFlags.NoSync |
-                          EnvironmentOpenFlags.WriteMap
+                          EnvironmentOpenFlags.WriteMap |
+                          EnvironmentOpenFlags.NoMemoryInitialization
     };
 
     /// <summary>
-    /// Creates options for maximum write throughput using NoSync + AppendData.
-    /// Combines NoSync (skip fsync) with AppendData (optimized B+ tree inserts).
+    /// Creates options for maximum write throughput using NoSync + AppendData + NoMemoryInitialization.
+    /// Combines NoSync (skip fsync), AppendData (optimized B+ tree inserts), and NoMemoryInitialization
+    /// (skip redundant zeroing of writable mmap pages before MDB_RESERVE overwrites them).
     /// WARNING: Data may be lost on system crash. Use when throughput is critical.
     /// </summary>
     public static LmdbStorageOptions MaxThroughput() => new()
@@ -118,7 +121,8 @@ public class LmdbStorageOptions
         EnvironmentFlags = EnvironmentOpenFlags.NoThreadLocalStorage |
                           EnvironmentOpenFlags.MapAsync |
                           EnvironmentOpenFlags.NoSync |
-                          EnvironmentOpenFlags.WriteMap,
+                          EnvironmentOpenFlags.WriteMap |
+                          EnvironmentOpenFlags.NoMemoryInitialization,
         UseAppendData = true
     };
 

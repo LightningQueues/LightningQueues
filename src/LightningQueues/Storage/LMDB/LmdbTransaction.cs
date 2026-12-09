@@ -4,10 +4,24 @@ using LightningDB;
 
 namespace LightningQueues.Storage.LMDB;
 
-public class LmdbTransaction(LightningTransaction tx, ReaderWriterLockSlim transactionLock)
-    : IDisposable
+public class LmdbTransaction : IDisposable
 {
-    public LightningTransaction Transaction { get; } = tx;
+    private readonly ReaderWriterLockSlim? _rwLock;
+    private readonly Lock? _writeLock;
+
+    public LmdbTransaction(LightningTransaction tx, ReaderWriterLockSlim transactionLock)
+    {
+        Transaction = tx;
+        _rwLock = transactionLock;
+    }
+
+    internal LmdbTransaction(LightningTransaction tx, Lock writeLock)
+    {
+        Transaction = tx;
+        _writeLock = writeLock;
+    }
+
+    public LightningTransaction Transaction { get; }
 
     public void Commit()
     {
@@ -25,7 +39,10 @@ public class LmdbTransaction(LightningTransaction tx, ReaderWriterLockSlim trans
         }
         finally
         {
-            transactionLock.ExitWriteLock();
+            if (_writeLock is not null)
+                _writeLock.Exit();
+            else
+                _rwLock?.ExitWriteLock();
         }
     }
 }

@@ -15,6 +15,7 @@ using Microsoft.Extensions.Logging;
 using LightningQueues.Net.Protocol.V2;
 using LightningQueues.Serialization;
 using LightningQueues.Storage;
+using LightningQueues.Storage.LMDB;
 
 namespace LightningQueues.Net.Tcp;
 
@@ -259,7 +260,11 @@ public class Sender : IDisposable
         pollInterval = pollInterval == default ? TimeSpan.FromMilliseconds(200) : pollInterval;
         var frameHeaderSize = _protocol.FrameHeaderSize;
         var v2Protocol = _protocol as Protocol.V2.SendingProtocol;
+        var lmdbStore = messageStore as LmdbMessageStore;
         var groups = new List<PooledOutgoingGroup>(4);
+        var nextGroups = new List<PooledOutgoingGroup>(2);
+        var ackedGroups = new List<PooledOutgoingGroup>(_maxInFlightBatches);
+        var ackedIdBatches = new ReadOnlyMemory<byte>[_maxInFlightBatches];
         var lastKey = new byte[16];
         var targetDestBuf = new byte[256];
         var targetQueueBuf = new byte[128];
@@ -276,6 +281,7 @@ public class Sender : IDisposable
                 _outgoingSignal.Reset();
                 groups.Clear();
 
+                var outgoingGen = lmdbStore is not null ? lmdbStore.CaptureOutgoingWriteGeneration() : -1;
                 var readCount = messageStore.ReadOutgoingGroups(
                     groups,
                     batchSize,
@@ -290,6 +296,9 @@ public class Sender : IDisposable
                     await _outgoingSignal.WaitAsync(pollInterval, cancellationToken).ConfigureAwait(false);
                     continue;
                 }
+
+                if (outgoingGen >= 0 && groups.Count == 1)
+                    groups[0].OutgoingWriteGeneration = outgoingGen;
 
                 // V2 Pipelined fast path: when additional outgoing batches remain for a single route, overlap LMDB reads,
                 // network writes, and coalesced binary ack deletes over one persistent connection.
@@ -308,10 +317,14 @@ public class Sender : IDisposable
                     await SendPipelinedV2Async(
                         v2Protocol,
                         messageStore,
+                        lmdbStore,
                         firstGroup,
                         lastKey,
                         targetDestBuf,
                         targetQueueBuf,
+                        nextGroups,
+                        ackedGroups,
+                        ackedIdBatches,
                         batchSize,
                         cancellationToken).ConfigureAwait(false);
                     continue;
@@ -448,10 +461,14 @@ public class Sender : IDisposable
     private async Task SendPipelinedV2Async(
         Protocol.V2.SendingProtocol v2Protocol,
         IMessageStore messageStore,
+        LmdbMessageStore? lmdbStore,
         PooledOutgoingGroup firstGroup,
         byte[] lastKey,
         byte[] targetDestBuf,
         byte[] targetQueueBuf,
+        List<PooledOutgoingGroup> nextGroups,
+        List<PooledOutgoingGroup> ackedGroups,
+        ReadOnlyMemory<byte>[] ackedIdBatches,
         int batchSize,
         CancellationToken shutdownToken)
     {
@@ -506,8 +523,7 @@ public class Sender : IDisposable
                 var ackBuf = ArrayPool<byte>.Shared.Rent(ackBufSize);
                 var buffered = 0;
                 var consumed = 0;
-                var ackedGroups = new List<PooledOutgoingGroup>(_maxInFlightBatches);
-                var ackedIdBatches = new ReadOnlyMemory<byte>[_maxInFlightBatches];
+                ackedGroups.Clear();
 
                 using var ackTimeoutCts = new CancellationTokenSource();
                 using var ackPipeReg = pipeCts.Token.UnsafeRegister(
@@ -588,7 +604,7 @@ public class Sender : IDisposable
                                     else
                                     {
                                         // Flush any already-confirmed batches before handling this error ack
-                                        FlushAckedGroups(messageStore, ackedGroups, ackedIdBatches, ackedCount);
+                                        FlushAckedGroups(messageStore, lmdbStore, ackedGroups, ackedIdBatches, ackedCount);
                                         ackedCount = 0;
                                         ackedGroups.Clear();
 
@@ -615,7 +631,7 @@ public class Sender : IDisposable
 
                                 if (ackedCount > 0)
                                 {
-                                    FlushAckedGroups(messageStore, ackedGroups, ackedIdBatches, ackedCount);
+                                    FlushAckedGroups(messageStore, lmdbStore, ackedGroups, ackedIdBatches, ackedCount);
                                     ackedGroups.Clear();
                                 }
                             }
@@ -649,7 +665,7 @@ public class Sender : IDisposable
             }, CancellationToken.None);
 
             // Writer loop: keep streaming subsequent batches for the same route while backlog exists
-            var nextGroups = new List<PooledOutgoingGroup>(2);
+            nextGroups.Clear();
             using var writeTimeoutCts = new CancellationTokenSource();
             using var writePipeReg = pipeCts.Token.UnsafeRegister(
                 static state => ((CancellationTokenSource)state!).Cancel(),
@@ -659,6 +675,7 @@ public class Sender : IDisposable
                 while (!pipeCts.IsCancellationRequested)
                 {
                     nextGroups.Clear();
+                    var nextGen = lmdbStore is not null ? lmdbStore.CaptureOutgoingWriteGeneration() : -1;
                     var nextCount = messageStore.ReadOutgoingGroups(
                         nextGroups,
                         batchSize,
@@ -682,6 +699,8 @@ public class Sender : IDisposable
 
                     var nextGroup = nextGroups[0];
                     nextGroups.Clear();
+                    if (nextGen >= 0)
+                        nextGroup.OutgoingWriteGeneration = nextGen;
 
                     try
                     {
@@ -751,6 +770,7 @@ public class Sender : IDisposable
 
     private static void FlushAckedGroups(
         IMessageStore messageStore,
+        LmdbMessageStore? lmdbStore,
         List<PooledOutgoingGroup> ackedGroups,
         ReadOnlyMemory<byte>[] ackedIdBatches,
         int ackedCount)
@@ -763,7 +783,15 @@ public class Sender : IDisposable
             if (ackedCount == 1)
             {
                 var g = ackedGroups[0];
-                messageStore.SuccessfullySentByFlatIds(g.FlatMessageIds, g.MessageCount);
+                if (lmdbStore is not null && g.OutgoingWriteGeneration >= 0)
+                    lmdbStore.SuccessfullySentByFlatIdsFast(g.FlatMessageIds, g.MessageCount, g.OutgoingWriteGeneration);
+                else
+                    messageStore.SuccessfullySentByFlatIds(g.FlatMessageIds, g.MessageCount);
+            }
+            else if (lmdbStore is not null)
+            {
+                var gen = ackedGroups[0].OutgoingWriteGeneration;
+                lmdbStore.SuccessfullySentByFlatIdBatchesFast(ackedIdBatches.AsSpan(0, ackedCount), gen);
             }
             else
             {

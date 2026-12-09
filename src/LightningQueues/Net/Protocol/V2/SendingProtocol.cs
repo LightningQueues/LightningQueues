@@ -12,6 +12,7 @@ using LightningQueues.Net.Security;
 using LightningQueues.Serialization;
 using LightningQueues.Serialization.V2;
 using LightningQueues.Storage;
+using LightningQueues.Storage.LMDB;
 using Microsoft.Extensions.Logging;
 
 namespace LightningQueues.Net.Protocol.V2;
@@ -141,7 +142,10 @@ public sealed class SendingProtocol(
         await ReadAndValidateAckAsync(securedStream, seqId, token).ConfigureAwait(false);
         Logger.SenderSuccessfullyReadReceived();
 
-        store.SuccessfullySentByFlatIds(group.FlatMessageIds, group.MessageCount);
+        if (group.OutgoingWriteGeneration >= 0 && store is LmdbMessageStore lmdbStore)
+            lmdbStore.SuccessfullySentByFlatIdsFast(group.FlatMessageIds, group.MessageCount, group.OutgoingWriteGeneration);
+        else
+            store.SuccessfullySentByFlatIds(group.FlatMessageIds, group.MessageCount);
         Logger.SenderStorageSuccessfullySent();
     }
 

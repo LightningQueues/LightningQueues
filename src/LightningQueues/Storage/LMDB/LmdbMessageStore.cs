@@ -20,7 +20,8 @@ public class LmdbMessageStore : IMessageStore
     private const int Utf8DbiCacheSize = 64;
     private const int Utf8DbiCacheMask = Utf8DbiCacheSize - 1;
 
-    private readonly ReaderWriterLockSlim _lock;
+    private readonly ReaderWriterLockSlim? _rwLock;
+    private readonly Lock _writeLock = new();
     private readonly LightningEnvironment _environment;
     private readonly IntPtr _envHandle;
     private readonly uint _outgoingDbi;
@@ -37,12 +38,46 @@ public class LmdbMessageStore : IMessageStore
     private int _readSessionPoolCount;
     private int _activeReaders;
     private long _writeGeneration;
+    private long _outgoingWriteGeneration;
     private bool _disposed;
 
     internal long CaptureWriteGeneration() => Volatile.Read(ref _writeGeneration);
+    internal long CaptureOutgoingWriteGeneration() => Volatile.Read(ref _outgoingWriteGeneration);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void BumpWriteGeneration() => Interlocked.Increment(ref _writeGeneration);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void BumpOutgoingWriteGeneration() => Interlocked.Increment(ref _outgoingWriteGeneration);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void EnterWrite()
+    {
+        if (_rwLock is not null) _rwLock.EnterWriteLock();
+        else _writeLock.Enter();
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool TryEnterWrite()
+        => _rwLock is not null ? _rwLock.TryEnterWriteLock(0) : _writeLock.TryEnter();
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void ExitWrite()
+    {
+        if (_rwLock is not null) _rwLock.ExitWriteLock();
+        else _writeLock.Exit();
+    }
+
+    internal bool TryGetQueueDbi(string queueName, out uint dbi)
+    {
+        if (_cachedDatabases.TryGetValue(queueName, out var cachedDb))
+        {
+            dbi = GetDatabaseHandle(cachedDb);
+            return true;
+        }
+        dbi = 0;
+        return false;
+    }
 
     [ThreadStatic]
     private static MdbSlice[]? _tlsReadSlices;
@@ -143,6 +178,19 @@ public class LmdbMessageStore : IMessageStore
     private GroupCommitBatch _currentGroupBatch = new();
     private bool _groupFlushScheduled;
 
+    // Adaptive group-commit state for contended single-message SuccessfullyReceived calls
+    private readonly Lock _ackGroupLock = new();
+    private List<PendingAck> _pendingAcks = new(32);
+    private List<PendingAck> _sparePendingAcks = new(32);
+    private GroupCommitBatch _currentAckGroupBatch = new();
+    private bool _ackFlushScheduled;
+
+    private readonly struct PendingAck(uint dbi, Guid messageId)
+    {
+        public readonly uint Dbi = dbi;
+        public readonly Guid MessageId = messageId;
+    }
+
     private sealed class GroupCommitBatch
     {
         public readonly ManualResetEventSlim Event = new(false);
@@ -187,14 +235,13 @@ public class LmdbMessageStore : IMessageStore
     public LmdbMessageStore(LightningEnvironment environment, IMessageSerializer serializer,
         LmdbStorageOptions? options)
     {
-        _lock = new ReaderWriterLockSlim(LockRecursionPolicy.SupportsRecursion);
         _environment = environment;
         _serializer = serializer;
         _v2Serializer = serializer as V2MessageSerializer;
         _keyComparer = options?.KeyComparer;
         _useAppendData = options?.UseAppendData ?? false;
         _useReserveSpace = (options?.UseReserveSpace ?? true) && _v2Serializer is not null;
-        _reserveSpaceThresholdBytes = options?.ReserveSpaceThresholdBytes ?? 4096;
+        _reserveSpaceThresholdBytes = options?.ReserveSpaceThresholdBytes ?? 0;
         _cachedDatabases = new ConcurrentDictionary<string, LightningDatabase>(StringComparer.Ordinal);
         if (!_environment.IsOpened)
         {
@@ -207,6 +254,9 @@ public class LmdbMessageStore : IMessageStore
             // Environment already opened by caller; assume managed read lock for safety unless explicitly configured without NoLock
             _useManagedReadLock = options is null || options.EnvironmentFlags.HasFlag(EnvironmentOpenFlags.NoLock);
         }
+        if (_useManagedReadLock)
+            _rwLock = new ReaderWriterLockSlim(LockRecursionPolicy.SupportsRecursion);
+
         _envHandle = GetEnvironmentHandle(_environment);
         CreateQueue(OutgoingQueue);
         _outgoingDbi = GetDatabaseHandle(GetCachedDatabase(OutgoingQueue));
@@ -414,7 +464,7 @@ public class LmdbMessageStore : IMessageStore
     {
         if (_useManagedReadLock)
         {
-            _lock.EnterReadLock();
+            _rwLock!.EnterReadLock();
         }
         else
         {
@@ -430,7 +480,7 @@ public class LmdbMessageStore : IMessageStore
     private void ExitRead()
     {
         if (_useManagedReadLock)
-            _lock.ExitReadLock();
+            _rwLock!.ExitReadLock();
         else
             Interlocked.Decrement(ref _activeReaders);
     }
@@ -446,7 +496,7 @@ public class LmdbMessageStore : IMessageStore
     {
         CheckDisposed();
         
-        _lock.EnterWriteLock();
+        EnterWrite();
         try
         {
             BumpWriteGeneration();
@@ -456,7 +506,7 @@ public class LmdbMessageStore : IMessageStore
         }
         finally
         {
-            _lock.ExitWriteLock();
+            ExitWrite();
         }
     }
     
@@ -536,7 +586,7 @@ public class LmdbMessageStore : IMessageStore
     {
         CheckDisposed();
 
-        _lock.EnterWriteLock();
+        EnterWrite();
         try
         {
             BumpWriteGeneration();
@@ -546,7 +596,7 @@ public class LmdbMessageStore : IMessageStore
         }
         finally
         {
-            _lock.ExitWriteLock();
+            ExitWrite();
         }
     }
 
@@ -581,7 +631,7 @@ public class LmdbMessageStore : IMessageStore
         if (frames.IsEmpty)
             return;
 
-        _lock.EnterWriteLock();
+        EnterWrite();
         try
         {
             BumpWriteGeneration();
@@ -678,7 +728,7 @@ public class LmdbMessageStore : IMessageStore
         }
         finally
         {
-            _lock.ExitWriteLock();
+            ExitWrite();
         }
     }
 
@@ -692,7 +742,7 @@ public class LmdbMessageStore : IMessageStore
         CheckDisposed();
         if (count == 0) return;
 
-        _lock.EnterWriteLock();
+        EnterWrite();
         try
         {
             BumpWriteGeneration();
@@ -758,7 +808,7 @@ public class LmdbMessageStore : IMessageStore
         }
         finally
         {
-            _lock.ExitWriteLock();
+            ExitWrite();
         }
     }
 
@@ -772,7 +822,7 @@ public class LmdbMessageStore : IMessageStore
         CheckDisposed();
         if (count == 0) return;
 
-        _lock.EnterWriteLock();
+        EnterWrite();
         try
         {
             BumpWriteGeneration();
@@ -787,7 +837,7 @@ public class LmdbMessageStore : IMessageStore
         }
         finally
         {
-            _lock.ExitWriteLock();
+            ExitWrite();
         }
     }
 
@@ -848,7 +898,7 @@ public class LmdbMessageStore : IMessageStore
     {
         CheckDisposed();
         
-        _lock.EnterWriteLock();
+        EnterWrite();
         try
         {
             BumpWriteGeneration();
@@ -875,7 +925,7 @@ public class LmdbMessageStore : IMessageStore
         }
         finally
         {
-            _lock.ExitWriteLock();
+            ExitWrite();
         }
     }
 
@@ -889,7 +939,7 @@ public class LmdbMessageStore : IMessageStore
             return;
 
         var dbi = GetDatabaseHandle(GetCachedDatabase(queueName));
-        _lock.EnterWriteLock();
+        EnterWrite();
         try
         {
             var canTryTruncate = expectedWriteGeneration >= 0
@@ -963,7 +1013,7 @@ public class LmdbMessageStore : IMessageStore
         }
         finally
         {
-            _lock.ExitWriteLock();
+            ExitWrite();
         }
     }
 
@@ -1001,16 +1051,20 @@ public class LmdbMessageStore : IMessageStore
     {
         CheckDisposed();
         
-        _lock.EnterWriteLock();
+        EnterWrite();
         try
         {
             BumpWriteGeneration();
+            BumpOutgoingWriteGeneration();
             // Note: When returning a transaction, caller is responsible for commit/rollback
-            return new LmdbTransaction(_environment.BeginTransaction(), _lock);
+            var tx = _environment.BeginTransaction();
+            return _rwLock is not null
+                ? new LmdbTransaction(tx, _rwLock)
+                : new LmdbTransaction(tx, _writeLock);
         }
         catch
         {
-            _lock.ExitWriteLock();
+            ExitWrite();
             throw;
         }
     }
@@ -1019,9 +1073,10 @@ public class LmdbMessageStore : IMessageStore
     {
         CheckDisposed();
         
-        _lock.EnterWriteLock();
+        EnterWrite();
         try
         {
+            BumpOutgoingWriteGeneration();
             using var tx = _environment.BeginTransaction();
             foreach (var message in messages)
             {
@@ -1031,7 +1086,7 @@ public class LmdbMessageStore : IMessageStore
         }
         finally
         {
-            _lock.ExitWriteLock();
+            ExitWrite();
         }
     }
 
@@ -1039,16 +1094,17 @@ public class LmdbMessageStore : IMessageStore
     {
         CheckDisposed();
 
-        _lock.EnterWriteLock();
+        EnterWrite();
         try
         {
+            BumpOutgoingWriteGeneration();
             using var tx = _environment.BeginTransaction();
             SuccessfullySent(tx, messages);
             ThrowIfError(tx.Commit());
         }
         finally
         {
-            _lock.ExitWriteLock();
+            ExitWrite();
         }
     }
 
@@ -1056,9 +1112,10 @@ public class LmdbMessageStore : IMessageStore
     {
         CheckDisposed();
 
-        _lock.EnterWriteLock();
+        EnterWrite();
         try
         {
+            BumpOutgoingWriteGeneration();
             var db = GetCachedDatabase(OutgoingQueue);
             using var tx = _environment.BeginTransaction();
             foreach (var messageId in messageIds)
@@ -1071,25 +1128,58 @@ public class LmdbMessageStore : IMessageStore
         }
         finally
         {
-            _lock.ExitWriteLock();
+            ExitWrite();
         }
     }
 
     public void SuccessfullySentByFlatIds(ReadOnlySpan<byte> flatMessageIds, int count)
+        => SuccessfullySentByFlatIdsFast(flatMessageIds, count, expectedOutgoingGeneration: -1);
+
+    internal void SuccessfullySentByFlatIdsFast(ReadOnlySpan<byte> flatMessageIds, int count, long expectedOutgoingGeneration)
     {
         CheckDisposed();
         if (count <= 0)
             return;
 
-        _lock.EnterWriteLock();
+        EnterWrite();
         try
         {
+            var canTryTruncate = expectedOutgoingGeneration >= 0
+                && count >= 32
+                && Volatile.Read(ref _outgoingWriteGeneration) == expectedOutgoingGeneration;
+
+            BumpOutgoingWriteGeneration();
+
             ThrowIfError(Lmdb.mdb_txn_begin(_envHandle, IntPtr.Zero, TransactionBeginFlags.None, out var txn));
             var txnFinalized = false;
             var cursor = IntPtr.Zero;
             try
             {
-                ThrowIfError(Lmdb.mdb_cursor_open(txn, _outgoingDbi, out cursor));
+                if (canTryTruncate
+                    && Lmdb.mdb_stat(txn, _outgoingDbi, out var stat) == MDBResultCode.Success
+                    && (long)stat.ms_entries == count)
+                {
+                    ThrowIfError(Lmdb.mdb_cursor_open(txn, _outgoingDbi, out cursor));
+                    MDBValue k = default;
+                    MDBValue v = default;
+                    if (Lmdb.mdb_cursor_get(cursor, ref k, ref v, CursorOperation.First) == MDBResultCode.Success
+                        && k.AsSpan().SequenceEqual(flatMessageIds.Slice(0, 16))
+                        && Lmdb.mdb_cursor_get(cursor, ref k, ref v, CursorOperation.Last) == MDBResultCode.Success
+                        && k.AsSpan().SequenceEqual(flatMessageIds.Slice((count - 1) * 16, 16)))
+                    {
+                        Lmdb.mdb_cursor_close(cursor);
+                        cursor = IntPtr.Zero;
+                        ThrowIfError(Lmdb.mdb_drop(txn, _outgoingDbi, false));
+                        txnFinalized = true;
+                        ThrowIfError(Lmdb.mdb_txn_commit(txn));
+                        return;
+                    }
+                }
+                else
+                {
+                    ThrowIfError(Lmdb.mdb_cursor_open(txn, _outgoingDbi, out cursor));
+                }
+
                 for (var i = 0; i < count; i++)
                 {
                     DeleteKeyWithNativePinnedCursor(cursor, flatMessageIds.Slice(i * 16, 16), i == 0);
@@ -1110,25 +1200,68 @@ public class LmdbMessageStore : IMessageStore
         }
         finally
         {
-            _lock.ExitWriteLock();
+            ExitWrite();
         }
     }
 
     public void SuccessfullySentByFlatIdBatches(ReadOnlySpan<ReadOnlyMemory<byte>> flatIdBatches)
+        => SuccessfullySentByFlatIdBatchesFast(flatIdBatches, expectedOutgoingGeneration: -1);
+
+    internal void SuccessfullySentByFlatIdBatchesFast(ReadOnlySpan<ReadOnlyMemory<byte>> flatIdBatches, long expectedOutgoingGeneration)
     {
         CheckDisposed();
         if (flatIdBatches.IsEmpty)
             return;
 
-        _lock.EnterWriteLock();
+        EnterWrite();
         try
         {
+            var canTryTruncate = expectedOutgoingGeneration >= 0
+                && Volatile.Read(ref _outgoingWriteGeneration) == expectedOutgoingGeneration;
+
+            BumpOutgoingWriteGeneration();
+
             ThrowIfError(Lmdb.mdb_txn_begin(_envHandle, IntPtr.Zero, TransactionBeginFlags.None, out var txn));
             var txnFinalized = false;
             var cursor = IntPtr.Zero;
             try
             {
-                ThrowIfError(Lmdb.mdb_cursor_open(txn, _outgoingDbi, out cursor));
+                if (canTryTruncate)
+                {
+                    var totalIds = 0;
+                    for (var b = 0; b < flatIdBatches.Length; b++)
+                        totalIds += flatIdBatches[b].Length / 16;
+
+                    if (totalIds >= 32
+                        && Lmdb.mdb_stat(txn, _outgoingDbi, out var stat) == MDBResultCode.Success
+                        && (long)stat.ms_entries == totalIds)
+                    {
+                        var firstBatchSpan = flatIdBatches[0].Span;
+                        var lastBatchSpan = flatIdBatches[^1].Span;
+                        if (firstBatchSpan.Length >= 16 && lastBatchSpan.Length >= 16)
+                        {
+                            ThrowIfError(Lmdb.mdb_cursor_open(txn, _outgoingDbi, out cursor));
+                            MDBValue k = default;
+                            MDBValue v = default;
+                            if (Lmdb.mdb_cursor_get(cursor, ref k, ref v, CursorOperation.First) == MDBResultCode.Success
+                                && k.AsSpan().SequenceEqual(firstBatchSpan.Slice(0, 16))
+                                && Lmdb.mdb_cursor_get(cursor, ref k, ref v, CursorOperation.Last) == MDBResultCode.Success
+                                && k.AsSpan().SequenceEqual(lastBatchSpan.Slice(lastBatchSpan.Length - 16, 16)))
+                            {
+                                Lmdb.mdb_cursor_close(cursor);
+                                cursor = IntPtr.Zero;
+                                ThrowIfError(Lmdb.mdb_drop(txn, _outgoingDbi, false));
+                                txnFinalized = true;
+                                ThrowIfError(Lmdb.mdb_txn_commit(txn));
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                if (cursor == IntPtr.Zero)
+                    ThrowIfError(Lmdb.mdb_cursor_open(txn, _outgoingDbi, out cursor));
+
                 var isFirst = true;
                 for (var b = 0; b < flatIdBatches.Length; b++)
                 {
@@ -1156,7 +1289,7 @@ public class LmdbMessageStore : IMessageStore
         }
         finally
         {
-            _lock.ExitWriteLock();
+            ExitWrite();
         }
     }
 
@@ -1219,6 +1352,7 @@ public class LmdbMessageStore : IMessageStore
             var totalBytes = 0;
             PooledOutgoingGroup? lastGroup = null;
             MDBValue lastKeyVal = default;
+            var isV2 = _v2Serializer is not null;
 
             while (rc == MDBResultCode.Success)
             {
@@ -1231,7 +1365,11 @@ public class LmdbMessageStore : IMessageStore
                     break;
                 }
 
-                if (_serializer.TryReadRoutingSpans(valueSpan, out var msgId, out var queueUtf8, out var destUtf8))
+                var hasRouting = isV2
+                    ? MessageFormatV2.TryReadRoutingSpans(valueSpan, out var msgId, out var queueUtf8, out var destUtf8)
+                    : _serializer.TryReadRoutingSpans(valueSpan, out msgId, out queueUtf8, out destUtf8);
+
+                if (hasRouting)
                 {
                     PooledOutgoingGroup? target;
                     if (lastGroup is not null && lastGroup.MatchesRoute(destUtf8, queueUtf8))
@@ -1331,10 +1469,11 @@ public class LmdbMessageStore : IMessageStore
         CheckDisposed();
         var queueNames = GetAllQueuesImpl();
         
-        _lock.EnterWriteLock();
+        EnterWrite();
         try
         {
             BumpWriteGeneration();
+            BumpOutgoingWriteGeneration();
             using var tx = _environment.BeginTransaction();
             foreach (var queueName in queueNames)
             {
@@ -1346,7 +1485,7 @@ public class LmdbMessageStore : IMessageStore
         }
         finally
         {
-            _lock.ExitWriteLock();
+            ExitWrite();
         }
     }
 
@@ -1807,53 +1946,155 @@ public class LmdbMessageStore : IMessageStore
         SuccessfullyReceived(tx, message);
     }
 
-    public unsafe void SuccessfullyReceived(Message message)
+    public void SuccessfullyReceived(Message message)
     {
         CheckDisposed();
         var dbi = GetDatabaseHandle(GetCachedDatabase(message.Queue.Span));
+        SuccessfullyReceivedByDbi(dbi, message.Id.MessageIdentifier);
+    }
 
-        _lock.EnterWriteLock();
-        try
+    internal unsafe void SuccessfullyReceivedByDbi(uint dbi, Guid messageId)
+    {
+        CheckDisposed();
+
+        // Uncontended zero-overhead fast path (avoid barging ahead of a queued group-commit leader)
+        if (!Volatile.Read(ref _ackFlushScheduled) && TryEnterWrite())
         {
-            BumpWriteGeneration();
-            ThrowIfError(Lmdb.mdb_txn_begin(_envHandle, IntPtr.Zero, TransactionBeginFlags.None, out var txn));
-            var txnFinalized = false;
             try
             {
-                MDBResultCode result;
-                var guid = message.Id.MessageIdentifier;
-                if (BitConverter.IsLittleEndian)
+                BumpWriteGeneration();
+                ThrowIfError(Lmdb.mdb_txn_begin(_envHandle, IntPtr.Zero, TransactionBeginFlags.None, out var txn));
+                var txnFinalized = false;
+                try
                 {
-                    var keyVal = CreateMdbValue(16, (byte*)&guid);
-                    result = Lmdb.mdb_del(txn, dbi, ref keyVal, IntPtr.Zero);
+                    DeleteSingleKeyNative(txn, dbi, messageId);
+                    txnFinalized = true;
+                    ThrowIfError(Lmdb.mdb_txn_commit(txn));
                 }
-                else
+                finally
                 {
-                    Span<byte> id = stackalloc byte[16];
-                    guid.TryWriteBytes(id);
-                    fixed (byte* keyPtr = id)
-                    {
-                        var keyVal = CreateMdbValue(16, keyPtr);
-                        result = Lmdb.mdb_del(txn, dbi, ref keyVal, IntPtr.Zero);
-                    }
+                    if (!txnFinalized)
+                        Lmdb.mdb_txn_abort(txn);
                 }
-
-                if (result != MDBResultCode.Success && result != MDBResultCode.NotFound)
-                    throw new StorageException("Error with LightningDB operation", result);
-
-                txnFinalized = true;
-                ThrowIfError(Lmdb.mdb_txn_commit(txn));
             }
             finally
             {
-                if (!txnFinalized)
-                    Lmdb.mdb_txn_abort(txn);
+                ExitWrite();
+            }
+            return;
+        }
+
+        // Contended path: adaptive group commit coalesces concurrent Receive() acks into ONE LMDB tx + ONE fsync
+        GroupCommitBatch batchHandle;
+        bool isLeader;
+        lock (_ackGroupLock)
+        {
+            _pendingAcks.Add(new PendingAck(dbi, messageId));
+            batchHandle = _currentAckGroupBatch;
+            if (!_ackFlushScheduled)
+            {
+                _ackFlushScheduled = true;
+                isLeader = true;
+            }
+            else
+            {
+                batchHandle.RemainingReferences++;
+                isLeader = false;
             }
         }
-        finally
+
+        if (!isLeader)
         {
-            _lock.ExitWriteLock();
+            batchHandle.Event.Wait();
+            var error = batchHandle.Error;
+            ReleaseGroupCommitBatch(batchHandle);
+            if (error is not null)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error).Throw();
+            return;
         }
+
+        try
+        {
+            EnterWrite();
+            try
+            {
+                List<PendingAck> batchToCommit;
+                lock (_ackGroupLock)
+                {
+                    batchToCommit = _pendingAcks;
+                    _pendingAcks = _sparePendingAcks;
+                    _pendingAcks.Clear();
+                    _sparePendingAcks = batchToCommit;
+                    _currentAckGroupBatch = RentGroupCommitBatch();
+                    _ackFlushScheduled = false;
+                }
+
+                CheckDisposed();
+                BumpWriteGeneration();
+                try
+                {
+                    ThrowIfError(Lmdb.mdb_txn_begin(_envHandle, IntPtr.Zero, TransactionBeginFlags.None, out var txn));
+                    var txnFinalized = false;
+                    try
+                    {
+                        for (var i = 0; i < batchToCommit.Count; i++)
+                        {
+                            var ack = batchToCommit[i];
+                            DeleteSingleKeyNative(txn, ack.Dbi, ack.MessageId);
+                        }
+                        txnFinalized = true;
+                        ThrowIfError(Lmdb.mdb_txn_commit(txn));
+                    }
+                    finally
+                    {
+                        if (!txnFinalized)
+                            Lmdb.mdb_txn_abort(txn);
+                    }
+                }
+                finally
+                {
+                    batchToCommit.Clear();
+                }
+            }
+            finally
+            {
+                ExitWrite();
+            }
+        }
+        catch (Exception ex)
+        {
+            batchHandle.Error = ex;
+            batchHandle.Event.Set();
+            ReleaseGroupCommitBatch(batchHandle);
+            throw;
+        }
+
+        batchHandle.Event.Set();
+        ReleaseGroupCommitBatch(batchHandle);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe void DeleteSingleKeyNative(IntPtr txn, uint dbi, Guid messageId)
+    {
+        MDBResultCode result;
+        if (BitConverter.IsLittleEndian)
+        {
+            var keyVal = CreateMdbValue(16, (byte*)&messageId);
+            result = Lmdb.mdb_del(txn, dbi, ref keyVal, IntPtr.Zero);
+        }
+        else
+        {
+            Span<byte> id = stackalloc byte[16];
+            messageId.TryWriteBytes(id);
+            fixed (byte* keyPtr = id)
+            {
+                var keyVal = CreateMdbValue(16, keyPtr);
+                result = Lmdb.mdb_del(txn, dbi, ref keyVal, IntPtr.Zero);
+            }
+        }
+
+        if (result != MDBResultCode.Success && result != MDBResultCode.NotFound)
+            throw new StorageException("Error with LightningDB operation", result);
     }
 
     private void SuccessfullyReceived(LightningTransaction tx, Message message)
@@ -1892,11 +2133,13 @@ public class LmdbMessageStore : IMessageStore
     {
         CheckDisposed();
 
-        // Fast path: uncontended single-message write acquires the write lock immediately with zero coalescing overhead
-        if (_lock.TryEnterWriteLock(0))
+        // Fast path: uncontended single-message write acquires the write lock immediately with zero coalescing overhead,
+        // unless a group-commit leader is already waiting (prevents lock barging from splitting durable fsync batches).
+        if (!Volatile.Read(ref _groupFlushScheduled) && TryEnterWrite())
         {
             try
             {
+                BumpOutgoingWriteGeneration();
                 ThrowIfError(Lmdb.mdb_txn_begin(_envHandle, IntPtr.Zero, TransactionBeginFlags.None, out var txn));
                 var txnFinalized = false;
                 var cursor = IntPtr.Zero;
@@ -1920,7 +2163,7 @@ public class LmdbMessageStore : IMessageStore
             }
             finally
             {
-                _lock.ExitWriteLock();
+                ExitWrite();
             }
             return;
         }
@@ -1956,7 +2199,7 @@ public class LmdbMessageStore : IMessageStore
 
         try
         {
-            _lock.EnterWriteLock();
+            EnterWrite();
             try
             {
                 List<Message> batchToCommit;
@@ -1971,6 +2214,7 @@ public class LmdbMessageStore : IMessageStore
                 }
 
                 CheckDisposed();
+                BumpOutgoingWriteGeneration();
                 try
                 {
                     ThrowIfError(Lmdb.mdb_txn_begin(_envHandle, IntPtr.Zero, TransactionBeginFlags.None, out var txn));
@@ -2005,7 +2249,7 @@ public class LmdbMessageStore : IMessageStore
             }
             finally
             {
-                _lock.ExitWriteLock();
+                ExitWrite();
             }
         }
         catch (Exception ex)
@@ -2024,9 +2268,10 @@ public class LmdbMessageStore : IMessageStore
     {
         CheckDisposed();
         
-        _lock.EnterWriteLock();
+        EnterWrite();
         try
         {
+            BumpOutgoingWriteGeneration();
             ThrowIfError(Lmdb.mdb_txn_begin(_envHandle, IntPtr.Zero, TransactionBeginFlags.None, out var txn));
             var txnFinalized = false;
             var cursor = IntPtr.Zero;
@@ -2053,7 +2298,7 @@ public class LmdbMessageStore : IMessageStore
         }
         finally
         {
-            _lock.ExitWriteLock();
+            ExitWrite();
         }
     }
 
@@ -2063,9 +2308,10 @@ public class LmdbMessageStore : IMessageStore
         if (messages.IsEmpty)
             return;
         
-        _lock.EnterWriteLock();
+        EnterWrite();
         try
         {
+            BumpOutgoingWriteGeneration();
             ThrowIfError(Lmdb.mdb_txn_begin(_envHandle, IntPtr.Zero, TransactionBeginFlags.None, out var txn));
             var txnFinalized = false;
             var cursor = IntPtr.Zero;
@@ -2092,7 +2338,7 @@ public class LmdbMessageStore : IMessageStore
         }
         finally
         {
-            _lock.ExitWriteLock();
+            ExitWrite();
         }
     }
 
@@ -2217,7 +2463,7 @@ public class LmdbMessageStore : IMessageStore
     {
         CheckDisposed();
 
-        _lock.EnterWriteLock();
+        EnterWrite();
         try
         {
             using var tx = _environment.BeginTransaction();
@@ -2232,7 +2478,7 @@ public class LmdbMessageStore : IMessageStore
         }
         finally
         {
-            _lock.ExitWriteLock();
+            ExitWrite();
         }
     }
 
@@ -2260,7 +2506,7 @@ public class LmdbMessageStore : IMessageStore
         if (disposing)
         {
             // Use write lock to ensure we don't dispose while another write operation is in progress
-            _lock.EnterWriteLock();
+            EnterWrite();
             try
             {
                 // Wait briefly for any lock-free MVCC readers to finish before closing the environment
@@ -2288,6 +2534,7 @@ public class LmdbMessageStore : IMessageStore
                         pooledGroupBatch.Event.Dispose();
                     }
                     _currentGroupBatch.Event.Dispose();
+                    _currentAckGroupBatch.Event.Dispose();
 
                     Array.Clear(_utf8DbiCache);
                     _cachedDatabases.Clear();
@@ -2305,10 +2552,10 @@ public class LmdbMessageStore : IMessageStore
             }
             finally
             {
-                _lock.ExitWriteLock();
+                ExitWrite();
                 
-                // Dispose the lock itself
-                _lock.Dispose();
+                // Dispose the lock itself if managed read-write lock was used
+                _rwLock?.Dispose();
             }
         }
     }
