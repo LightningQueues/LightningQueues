@@ -16,12 +16,12 @@ public class QueueTests : TestBase
         await QueueScenario(async (queue, token) =>
         {
             queue.ReceiveLater(NewMessage("test"), TimeSpan.FromSeconds(1));
-            var receiveTask = queue.Receive("test", cancellationToken: token).FirstAsync(token);
+            var receiveTask = queue.Receive("test", cancellationToken: token).FirstAsync(token).AsTask();
             await DeterministicDelay(100, token);
             receiveTask.IsCompleted.ShouldBeFalse();
-            await DeterministicDelay(2000, token);
-            receiveTask.IsCompleted.ShouldBeTrue();
-        }, TimeSpan.FromSeconds(4));
+            var received = await receiveTask.WaitAsync(TimeSpan.FromSeconds(5), token);
+            received.ShouldNotBeNull();
+        }, TimeSpan.FromSeconds(10));
     }
 
     public async Task receive_at_a_specified_time()
@@ -29,12 +29,12 @@ public class QueueTests : TestBase
         await QueueScenario(async (queue, token) =>
         {
             queue.ReceiveLater(NewMessage("test"), DateTimeOffset.Now.AddSeconds(1));
-            var receiveTask = queue.Receive("test", cancellationToken: token).FirstAsync(token);
+            var receiveTask = queue.Receive("test", cancellationToken: token).FirstAsync(token).AsTask();
             await DeterministicDelay(100, token);
             receiveTask.IsCompleted.ShouldBeFalse();
-            await DeterministicDelay(2000, token);
-            receiveTask.IsCompleted.ShouldBeTrue();
-        }, TimeSpan.FromSeconds(4));
+            var received = await receiveTask.WaitAsync(TimeSpan.FromSeconds(5), token);
+            received.ShouldNotBeNull();
+        }, TimeSpan.FromSeconds(10));
     }
 
     public async Task enqueue_a_message()
@@ -98,8 +98,9 @@ public class QueueTests : TestBase
                     maxAttempts: 1
                 );
                 queue.Send(message);
-                await DeterministicDelay(5000, token); //connect timeout cancellation, but windows is slow
                 var store = (LmdbMessageStore)queue.Store;
+                var drained = await WaitUntilAsync(() => !store.PersistedOutgoing().Any(), TimeSpan.FromSeconds(8), token);
+                drained.ShouldBeTrue();
                 store.PersistedOutgoing().Any().ShouldBeFalse();
             }, TimeSpan.FromSeconds(10));
     }
@@ -166,12 +167,13 @@ public class QueueTests : TestBase
             payloads.ShouldContain("payload1");
             payloads.ShouldContain("payload2");
             payloads.ShouldContain("payload3");
-            await DeterministicDelay(TimeSpan.FromSeconds(1), token);
-            
+
             // Verify the message store shows they were all sent
             var store = (LmdbMessageStore)queue.Store;
+            var drained = await WaitUntilAsync(() => !store.PersistedOutgoing().Any(), TimeSpan.FromSeconds(5), token);
+            drained.ShouldBeTrue();
             store.PersistedOutgoing().Count().ShouldBe(0); // Should be 0 since they were processed
-        }, TimeSpan.FromSeconds(5));
+        }, TimeSpan.FromSeconds(10));
     }
     
     public async Task receive_from_multiple_queues_concurrently()

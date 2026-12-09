@@ -170,31 +170,34 @@ public class Sender : IDisposable
 
     private async Task<IPAddress?> ResolveDnsAsync(string hostName, CancellationToken cancellationToken)
     {
+        if (IPAddress.TryParse(hostName, out var parsed))
+            return parsed;
+
         if (_dnsCache.TryGetValue(hostName, out var cachedEntry) && !cachedEntry.IsExpired)
-        {
-            return cachedEntry.Addresses[0];
-        }
+            return SelectPreferredAddress(cachedEntry.Addresses);
 
-        try
+        var addresses = await Dns.GetHostAddressesAsync(hostName, cancellationToken).ConfigureAwait(false);
+        if (addresses.Length > 0)
         {
-            var addresses = await Dns.GetHostAddressesAsync(hostName, cancellationToken).ConfigureAwait(false);
-            if (addresses.Length > 0)
+            _dnsCache[hostName] = new CachedDnsEntry
             {
-                _dnsCache[hostName] = new CachedDnsEntry
-                {
-                    Addresses = addresses,
-                    CachedAt = DateTime.UtcNow
-                };
-                return addresses[0];
-            }
-        }
-        catch
-        {
-            // Fall back to default resolution if caching fails
+                Addresses = addresses,
+                CachedAt = DateTime.UtcNow
+            };
+            return SelectPreferredAddress(addresses);
         }
 
-        var fallbackAddresses = Dns.GetHostAddresses(hostName);
-        return fallbackAddresses.Length > 0 ? fallbackAddresses[0] : null;
+        return null;
+    }
+
+    private static IPAddress SelectPreferredAddress(IPAddress[] addresses)
+    {
+        for (var i = 0; i < addresses.Length; i++)
+        {
+            if (addresses[i].AddressFamily == AddressFamily.InterNetwork)
+                return addresses[i];
+        }
+        return addresses[0];
     }
 
     private async Task<(PooledTcpClient Client, bool Reused)> GetConnectionAsync(CachedEndpointInfo endpointInfo, CancellationToken cancellationToken)
@@ -219,27 +222,29 @@ public class Sender : IDisposable
     private async Task<PooledTcpClient> CreateFreshConnectionAsync(CachedEndpointInfo endpointInfo, CancellationToken cancellationToken)
     {
         var uri = endpointInfo.Uri;
-        var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        IPAddress? targetAddress = null;
+        if (uri.IsLoopback || Dns.GetHostName() == uri.Host)
+        {
+            targetAddress = IPAddress.Loopback;
+        }
+        else
+        {
+            targetAddress = await ResolveDnsAsync(uri.Host, cancellationToken).ConfigureAwait(false);
+        }
+
+        var addressFamily = targetAddress?.AddressFamily ?? AddressFamily.InterNetwork;
+        var socket = new Socket(addressFamily, SocketType.Stream, ProtocolType.Tcp);
         try
         {
-            if (uri.IsLoopback || Dns.GetHostName() == uri.Host)
+            if (targetAddress is not null)
             {
-                await socket.ConnectAsync(IPAddress.Loopback, uri.Port, cancellationToken)
+                await socket.ConnectAsync(targetAddress, uri.Port, cancellationToken)
                     .ConfigureAwait(false);
             }
             else
             {
-                var resolvedAddress = await ResolveDnsAsync(uri.Host, cancellationToken).ConfigureAwait(false);
-                if (resolvedAddress != null)
-                {
-                    await socket.ConnectAsync(resolvedAddress, uri.Port, cancellationToken)
-                        .ConfigureAwait(false);
-                }
-                else
-                {
-                    await socket.ConnectAsync(uri.Host, uri.Port, cancellationToken)
-                        .ConfigureAwait(false);
-                }
+                await socket.ConnectAsync(uri.Host, uri.Port, cancellationToken)
+                    .ConfigureAwait(false);
             }
 
             socket.NoDelay = true;

@@ -16,6 +16,10 @@ public class ConcurrencyAndBatchReceiveTests : TestBase
         .WithDefaultsForTest(Console)
         .BuildAndStartQueue(queueName);
 
+    private Queue NewStrictAcidQueue(string queueName) => new QueueConfiguration()
+        .WithStrictAcidDefaultsForTest(Console)
+        .BuildAndStartQueue(queueName);
+
     public async Task commit_changes_inside_receive_loop_does_not_throw_lock_recursion()
     {
         await QueueScenario(async (queue, token) =>
@@ -701,8 +705,8 @@ public class ConcurrencyAndBatchReceiveTests : TestBase
 
     public async Task strict_acid_default_multi_producer_e2e_preserves_zero_message_loss()
     {
-        using var sender = NewQueue("acid_sender");
-        using var receiver = NewQueue("acid_receiver");
+        using var sender = NewStrictAcidQueue("acid_sender");
+        using var receiver = NewStrictAcidQueue("acid_receiver");
 
         const int producers = 12;
         const int perProducer = 50;
@@ -760,8 +764,8 @@ public class ConcurrencyAndBatchReceiveTests : TestBase
 
     public async Task send_async_and_successfully_received_async_coalesce_concurrent_callers_with_zero_loss()
     {
-        using var sender = NewQueue("async_sender");
-        using var receiver = NewQueue("async_receiver");
+        using var sender = NewStrictAcidQueue("async_sender");
+        using var receiver = NewStrictAcidQueue("async_receiver");
         var dest = $"lq.tcp://localhost:{receiver.Endpoint.Port}";
 
         const int singleCallers = 200;

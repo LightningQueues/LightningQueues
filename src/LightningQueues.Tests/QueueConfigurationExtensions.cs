@@ -22,9 +22,21 @@ public static class QueueConfigurationExtensions
             configuration.WithDefaults();
             configuration.StoreWithLmdb(TestBase.TempPath(), new EnvironmentConfiguration
             {
-                MapSize = 1024 * 1024 * 100,
+                MapSize = 1024 * 1024 * 32,
                 MaxDatabases = 5
-            });
+            }, LmdbStorageOptions.HighPerformance());
+            configuration.LogWith(new RecordingLogger(console, LogLevel.Information));
+            return configuration;
+        }
+
+        public QueueConfiguration WithStrictAcidDefaultsForTest(TextWriter? console = null)
+        {
+            configuration.WithDefaults();
+            configuration.StoreWithLmdb(TestBase.TempPath(), new EnvironmentConfiguration
+            {
+                MapSize = 1024 * 1024 * 32,
+                MaxDatabases = 5
+            }, storageOptions: null);
             configuration.LogWith(new RecordingLogger(console, LogLevel.Information));
             return configuration;
         }

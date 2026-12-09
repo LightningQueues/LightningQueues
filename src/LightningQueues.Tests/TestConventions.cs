@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Threading.Tasks;
 using Fixie;
 using LightningQueues.Tests;
@@ -32,12 +33,21 @@ class ParallelExecutionWithCleanup(TestEnvironment environment) : IExecution
 
     private async Task RunTestsInParallel(TestSuite testSuite)
     {
-        await Parallel.ForEachAsync(testSuite.TestClasses, async (testClass, _) =>
+        var allTests = new List<(TestClass TestClass, Test Test)>();
+        foreach (var testClass in testSuite.TestClasses)
         {
-            await Parallel.ForEachAsync(testClass.Tests, async (test, _) =>
-            {
-                await ActualRunTest(testClass, test);
-            });
+            foreach (var test in testClass.Tests)
+                allTests.Add((testClass, test));
+        }
+
+        var options = new ParallelOptions
+        {
+            MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 2, 4)
+        };
+
+        await Parallel.ForEachAsync(allTests, options, async (item, _) =>
+        {
+            await ActualRunTest(item.TestClass, item.Test);
         });
     }
 

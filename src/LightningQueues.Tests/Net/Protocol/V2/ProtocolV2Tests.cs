@@ -64,7 +64,8 @@ public class ProtocolV2Tests : TestBase
         }
 
         expectedIds.Count.ShouldBe(0);
-        await DeterministicDelay(100, cts.Token);
+        var drained = await WaitUntilAsync(() => !sender.Store.PersistedOutgoing().Any(), TimeSpan.FromSeconds(5), cts.Token);
+        drained.ShouldBeTrue();
         sender.Store.PersistedOutgoing().Any().ShouldBeFalse();
     }
 

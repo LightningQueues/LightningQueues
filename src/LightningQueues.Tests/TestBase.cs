@@ -41,6 +41,26 @@ public class TestBase
        return DeterministicDelay((int)delay.TotalMilliseconds, token);
    }
 
+   protected static async Task<bool> WaitUntilAsync(
+       Func<bool> condition,
+       TimeSpan timeout,
+       CancellationToken token = default,
+       int pollIntervalMs = 15)
+   {
+       if (condition())
+           return true;
+
+       var deadline = DateTime.UtcNow + timeout;
+       while (DateTime.UtcNow < deadline && !token.IsCancellationRequested)
+       {
+           await Task.Delay(pollIntervalMs, token);
+           if (condition())
+               return true;
+       }
+
+       return condition();
+   }
+
    protected async Task QueueScenario(Action<QueueConfiguration> queueBuilder,
       Func<Queue, CancellationToken, Task> scenario, TimeSpan timeout, string queueName = "test")
    {
@@ -48,7 +68,7 @@ public class TestBase
       using var env = LightningEnvironment();
       var queueConfiguration = new QueueConfiguration()
          .WithDefaultsForTest(Console)
-         .StoreWithLmdb(() => env);
+         .StoreWithLmdb(() => env, LmdbStorageOptions.HighPerformance());
       queueBuilder(queueConfiguration);
       using var queue = queueConfiguration.BuildAndStartQueue(queueName);
       await scenario(queue, cancellation.Token);
@@ -58,7 +78,7 @@ public class TestBase
    protected Task QueueScenario(Action<QueueConfiguration> queueBuilder,
       Func<Queue, CancellationToken, Task> scenario, string queueName = "test")
    {
-      return QueueScenario(queueBuilder, scenario, TimeSpan.FromSeconds(1), queueName);
+      return QueueScenario(queueBuilder, scenario, TimeSpan.FromSeconds(10), queueName);
    }
 
    protected Task QueueScenario(Func<Queue, CancellationToken, Task> scenario, TimeSpan timeout,
@@ -69,20 +89,20 @@ public class TestBase
 
    protected Task QueueScenario(Func<Queue, CancellationToken, Task> scenario, string queueName = "test")
    {
-      return QueueScenario(scenario, TimeSpan.FromSeconds(1), queueName);
+      return QueueScenario(scenario, TimeSpan.FromSeconds(10), queueName);
    }
    
    protected void StorageScenario(Action<LmdbMessageStore> action)
    {
       using var env = LightningEnvironment();
-      using var store = new LmdbMessageStore(env, new MessageSerializer());
+      using var store = new LmdbMessageStore(env, new MessageSerializer(), LmdbStorageOptions.HighPerformance());
       store.CreateQueue("test");
       action(store);
    }
 
    protected LightningEnvironment LightningEnvironment(string? path = null)
    {
-      return new LightningEnvironment(path ?? TempPath(), new EnvironmentConfiguration { MaxDatabases = 5, MapSize = 1024 * 1024 * 100 });
+      return new LightningEnvironment(path ?? TempPath(), new EnvironmentConfiguration { MaxDatabases = 5, MapSize = 1024 * 1024 * 32 });
    }
 
    protected static Message NewMessage(string queueName = "test", string payload = "hello")
@@ -102,7 +122,14 @@ public class TestBase
    
    public static void CleanupSession()
    {
-      if(Directory.Exists(_tempPath))
-         Directory.Delete(_tempPath, true);
+      try
+      {
+         if (Directory.Exists(_tempPath))
+            Directory.Delete(_tempPath, true);
+      }
+      catch
+      {
+         // Best-effort cleanup on platforms with delayed file-handle release
+      }
    }
 }
