@@ -1,9 +1,10 @@
 ﻿using System;
+using System.Buffers;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Threading;
-using System.Threading.Channels;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using LightningQueues.Net;
@@ -21,9 +22,11 @@ public class Queue : IDisposable, IAsyncDisposable
 {
     private readonly Sender _sender;
     private readonly Receiver _receiver;
-    private readonly Channel<Message> _receivingChannel;
     private readonly CancellationTokenSource _cancelOnDispose;
     private readonly ILogger _logger;
+    private readonly ConcurrentDictionary<string, AsyncSignal> _incomingSignals = new(StringComparer.Ordinal);
+    private readonly int _senderBatchSize;
+    private long _outOfOrderEpoch;
     private Task? _sendingTask;
     private Task? _receivingTask;
 
@@ -34,14 +37,15 @@ public class Queue : IDisposable, IAsyncDisposable
     /// <param name="sender">The component responsible for sending messages over the network.</param>
     /// <param name="messageStore">The storage system for persisting messages.</param>
     /// <param name="logger">The logger for recording queue operations.</param>
-    public Queue(Receiver receiver, Sender sender, IMessageStore messageStore, ILogger logger)
+    /// <param name="senderBatchSize">Maximum number of outgoing messages sent per batch.</param>
+    public Queue(Receiver receiver, Sender sender, IMessageStore messageStore, ILogger logger, int senderBatchSize = 500)
     {
         _receiver = receiver;
         _sender = sender;
         _cancelOnDispose = new CancellationTokenSource();
         Store = messageStore;
-        _receivingChannel = Channel.CreateUnbounded<Message>();
         _logger = logger;
+        _senderBatchSize = senderBatchSize > 0 ? senderBatchSize : 500;
     }
 
     /// <summary>
@@ -59,14 +63,24 @@ public class Queue : IDisposable, IAsyncDisposable
     /// </summary>
     public IMessageStore Store { get; }
 
+    internal void NotifyOutgoing() => _sender.NotifyOutgoing();
+
+    internal void NotifyIncoming(string queueName, bool outOfOrder = false)
+    {
+        if (outOfOrder)
+            Interlocked.Increment(ref _outOfOrderEpoch);
+
+        if (_incomingSignals.TryGetValue(queueName, out var signal))
+            signal.Signal();
+    }
+
+    private AsyncSignal GetOrCreateIncomingSignal(string queueName)
+        => _incomingSignals.GetOrAdd(queueName, static _ => new AsyncSignal());
+
     /// <summary>
     /// Creates a new queue with the specified name.
     /// </summary>
     /// <param name="queueName">The name of the queue to create.</param>
-    /// <remarks>
-    /// Queue names must be unique within a queue instance. This method creates the 
-    /// underlying storage structures needed for the queue.
-    /// </remarks>
     public void CreateQueue(string queueName)
     {
         Store.CreateQueue(queueName);
@@ -75,11 +89,6 @@ public class Queue : IDisposable, IAsyncDisposable
     /// <summary>
     /// Starts the queue's processing operations.
     /// </summary>
-    /// <remarks>
-    /// This method begins the message receiving and sending operations for the queue.
-    /// It must be called after creating the queue and before attempting to send or receive messages.
-    /// The method starts background tasks that handle sending and receiving of messages.
-    /// </remarks>
     public void Start()
     {
         try
@@ -95,7 +104,7 @@ public class Queue : IDisposable, IAsyncDisposable
 
     private async Task StartReceivingAsync(CancellationToken token)
     {
-        await _receiver.StartReceivingAsync(_receivingChannel.Writer, token).ConfigureAwait(false);
+        await _receiver.StartReceivingAsync(queueName => NotifyIncoming(queueName), token).ConfigureAwait(false);
     }
 
     private async Task StartSendingAsync(CancellationToken token)
@@ -103,7 +112,7 @@ public class Queue : IDisposable, IAsyncDisposable
         _logger.QueueStarting();
         var errorPolicy = new SendingErrorPolicy(_logger, Store, _sender.FailedToSend());
         var errorTask = errorPolicy.StartRetries(token);
-        
+
         // Task to handle retry messages by putting them back into outgoing storage
         var retryTask = Task.Run(async () =>
         {
@@ -114,6 +123,7 @@ public class Queue : IDisposable, IAsyncDisposable
                 try
                 {
                     Store.StoreOutgoing(retryMessage);
+                    _sender.NotifyOutgoing();
                 }
                 catch (Exception ex)
                 {
@@ -121,9 +131,8 @@ public class Queue : IDisposable, IAsyncDisposable
                 }
             }
         }, token);
-        
-        // Start the sending task using storage-based approach
-        var sendingTask = _sender.StartSendingAsync(Store, 50, TimeSpan.FromMilliseconds(200), token).AsTask();
+
+        var sendingTask = _sender.StartSendingAsync(Store, _senderBatchSize, TimeSpan.FromMilliseconds(200), token).AsTask();
 
         await Task.WhenAll(sendingTask, errorTask.AsTask(), retryTask).ConfigureAwait(false);
     }
@@ -132,55 +141,72 @@ public class Queue : IDisposable, IAsyncDisposable
     /// Receives messages from the specified queue as an asynchronous stream.
     /// </summary>
     /// <param name="queueName">The name of the queue to receive messages from.</param>
-    /// <param name="pollIntervalInMilliseconds">The period to rest before checking for new messages if no messages are found.</param>
+    /// <param name="pollIntervalInMilliseconds">Fallback poll interval if no wake signal arrives.</param>
     /// <param name="cancellationToken">A token to cancel the receive operation.</param>
-    /// <returns>
-    /// An asynchronous stream of <see cref="MessageContext"/> objects, each containing
-    /// a message and its associated queue context for processing.
-    /// </returns>
-    /// <remarks>
-    /// This method returns an IAsyncEnumerable that first yields all persisted messages
-    /// from storage, then continuously streams newly arriving messages. The stream continues
-    /// until canceled via the cancellation token or when the queue is disposed.
-    /// 
-    /// Each message is wrapped in a MessageContext that provides operations for
-    /// processing the message such as marking it as received, moving it to another queue,
-    /// or scheduling it for later processing.
-    /// </remarks>
+    /// <returns>An asynchronous stream of <see cref="MessageContext"/> objects.</returns>
     public async IAsyncEnumerable<MessageContext> Receive(string queueName, int pollIntervalInMilliseconds = 200, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        // Combine the user's token with our disposal token, creating as few objects as possible
         using var linkedSource = cancellationToken != CancellationToken.None
             ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _cancelOnDispose.Token)
             : null;
         var effectiveToken = linkedSource?.Token ?? _cancelOnDispose.Token;
 
-        TimeSpan pollInterval = TimeSpan.FromMilliseconds(pollIntervalInMilliseconds);
+        var pollInterval = TimeSpan.FromMilliseconds(pollIntervalInMilliseconds);
+        var signal = GetOrCreateIncomingSignal(queueName);
+        const int receiveBatchSize = 256;
+        var batchBuffer = ArrayPool<Message>.Shared.Rent(receiveBatchSize);
+        var prevFirstKey = new byte[16];
+        var prevLastKey = new byte[16];
+        var nextFirstKey = new byte[16];
+        var nextLastKey = new byte[16];
+        var hasPrevBatch = false;
+        var observedEpoch = Volatile.Read(ref _outOfOrderEpoch);
+
         _logger.QueueStartReceiving(queueName);
-        
-        while (!effectiveToken.IsCancellationRequested)
+
+        try
         {
-            var foundNewMessages = false;
-            
-            // Read messages from storage
-            foreach (var message in Store.PersistedIncoming(queueName))
+            while (!effectiveToken.IsCancellationRequested)
             {
-                if (effectiveToken.IsCancellationRequested)
-                    yield break;
-                
-                if (message.Queue.Span.SequenceEqual(queueName.AsSpan()))
+                signal.Reset();
+
+                var currentEpoch = Volatile.Read(ref _outOfOrderEpoch);
+                if (currentEpoch != observedEpoch)
                 {
-                    foundNewMessages = true;
-                    yield return new MessageContext(message, this);
+                    hasPrevBatch = false;
+                    observedEpoch = currentEpoch;
                 }
-            }
-            
-            // If no new messages found, wait before polling again
-            if (!foundNewMessages)
-            {
+
+                // Read a bounded batch into pooled Message[] and release the read tx IMMEDIATELY before yielding
+                var readCount = Store.ReadIncomingBatch(
+                    queueName,
+                    batchBuffer.AsSpan(0, receiveBatchSize),
+                    hasPrevBatch ? prevFirstKey : ReadOnlySpan<byte>.Empty,
+                    hasPrevBatch ? prevLastKey : ReadOnlySpan<byte>.Empty,
+                    nextFirstKey,
+                    nextLastKey);
+
+                if (readCount > 0)
+                {
+                    Buffer.BlockCopy(nextFirstKey, 0, prevFirstKey, 0, 16);
+                    Buffer.BlockCopy(nextLastKey, 0, prevLastKey, 0, 16);
+                    hasPrevBatch = true;
+
+                    for (var i = 0; i < readCount; i++)
+                    {
+                        if (effectiveToken.IsCancellationRequested)
+                            yield break;
+
+                        yield return new MessageContext(batchBuffer[i], this);
+                    }
+
+                    if (readCount == receiveBatchSize)
+                        continue;
+                }
+
                 try
                 {
-                    await Task.Delay(pollInterval, effectiveToken).ConfigureAwait(false);
+                    await signal.WaitAsync(pollInterval, effectiveToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -188,50 +214,125 @@ public class Queue : IDisposable, IAsyncDisposable
                 }
             }
         }
+        finally
+        {
+            ArrayPool<Message>.Shared.Return(batchBuffer, clearArray: true);
+        }
+    }
+
+    /// <summary>
+    /// Receives messages from the specified queue in batches, allowing the consumer to
+    /// acknowledge an entire batch in a single LMDB write transaction for maximum throughput.
+    /// Uses pooled Message[] buffers to avoid Large Object Heap allocations.
+    /// </summary>
+    /// <remarks>
+    /// The yielded <see cref="MessageBatchContext"/> and its <see cref="MessageBatchContext.Messages"/>
+    /// buffer are reused across iterations of the async stream; process and commit each batch before
+    /// advancing to the next iteration (individual <see cref="Message"/> values can be copied out safely).
+    /// </remarks>
+    public async IAsyncEnumerable<MessageBatchContext> ReceiveBatch(
+        string queueName,
+        int maxBatchSize = 256,
+        int pollIntervalInMilliseconds = 200,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxBatchSize, 1);
+
+        using var linkedSource = cancellationToken != CancellationToken.None
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _cancelOnDispose.Token)
+            : null;
+        var effectiveToken = linkedSource?.Token ?? _cancelOnDispose.Token;
+
+        var pollInterval = TimeSpan.FromMilliseconds(pollIntervalInMilliseconds);
+        var signal = GetOrCreateIncomingSignal(queueName);
+        var batchBuffer = ArrayPool<Message>.Shared.Rent(maxBatchSize);
+        var batchContext = new MessageBatchContext(this, queueName, batchBuffer, 0);
+        var prevFirstKey = new byte[16];
+        var prevLastKey = new byte[16];
+        var nextFirstKey = new byte[16];
+        var nextLastKey = new byte[16];
+        var hasPrevBatch = false;
+        var observedEpoch = Volatile.Read(ref _outOfOrderEpoch);
+
+        _logger.QueueStartReceiving(queueName);
+
+        try
+        {
+            while (!effectiveToken.IsCancellationRequested)
+            {
+                signal.Reset();
+
+                var currentEpoch = Volatile.Read(ref _outOfOrderEpoch);
+                if (currentEpoch != observedEpoch)
+                {
+                    hasPrevBatch = false;
+                    observedEpoch = currentEpoch;
+                }
+
+                var readCount = Store.ReadIncomingBatch(
+                    queueName,
+                    batchBuffer.AsSpan(0, maxBatchSize),
+                    hasPrevBatch ? prevFirstKey : ReadOnlySpan<byte>.Empty,
+                    hasPrevBatch ? prevLastKey : ReadOnlySpan<byte>.Empty,
+                    nextFirstKey,
+                    nextLastKey);
+
+                if (readCount > 0)
+                {
+                    Buffer.BlockCopy(nextFirstKey, 0, prevFirstKey, 0, 16);
+                    Buffer.BlockCopy(nextLastKey, 0, prevLastKey, 0, 16);
+                    hasPrevBatch = true;
+
+                    batchContext.Reset(batchBuffer, readCount);
+                    yield return batchContext;
+
+                    if (readCount == maxBatchSize)
+                        continue;
+                }
+
+                try
+                {
+                    await signal.WaitAsync(pollInterval, effectiveToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    yield break;
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<Message>.Shared.Return(batchBuffer, clearArray: true);
+        }
     }
 
     /// <summary>
     /// Moves a message from its current queue to another queue.
     /// </summary>
-    /// <param name="queueName">The name of the target queue.</param>
-    /// <param name="message">The message to move.</param>
-    /// <remarks>
-    /// This operation updates the message's queue property and persists the change in storage.
-    /// The message becomes immediately available for consumers of the target queue.
-    /// </remarks>
     public void MoveToQueue(string queueName, Message message)
     {
         _logger.QueueMoveMessage(message.Id, queueName);
         using var tx = Store.BeginTransaction();
         Store.MoveToQueue(tx, queueName, message);
         tx.Commit();
+        NotifyIncoming(queueName, outOfOrder: true);
     }
 
     /// <summary>
     /// Adds a message directly to a queue for local processing.
     /// </summary>
-    /// <param name="message">The message to enqueue.</param>
-    /// <remarks>
-    /// Unlike <see cref="Send"/>, this method adds a message directly to a local queue
-    /// without sending it over the network. The message is stored for persistence and
-    /// made available for immediate processing.
-    /// </remarks>
     public void Enqueue(Message message)
     {
-        _logger.QueueEnqueue(message.Id, message.QueueString);
+        if (_logger.IsEnabled(LogLevel.Debug))
+            _logger.QueueEnqueue(message.Id, message.QueueString);
         Store.StoreIncoming(message);
+        if (message.QueueString is { } queueName)
+            NotifyIncoming(queueName, outOfOrder: true);
     }
 
     /// <summary>
     /// Schedules a message to be available for processing after a specified delay.
     /// </summary>
-    /// <param name="message">The message to delay.</param>
-    /// <param name="timeSpan">The time to delay processing of the message.</param>
-    /// <remarks>
-    /// The message will not be available for receipt until the specified time has elapsed.
-    /// This method does not persist the delay information, so if the queue is restarted
-    /// before the delay completes, the message may be processed earlier than expected.
-    /// </remarks>
     public void ReceiveLater(Message message, TimeSpan timeSpan)
     {
         _logger.QueueReceiveLater(message.Id, timeSpan);
@@ -239,10 +340,12 @@ public class Queue : IDisposable, IAsyncDisposable
         {
             try
             {
-                await Task.Delay(timeSpan, _cancelOnDispose.Token);
+                await Task.Delay(timeSpan, _cancelOnDispose.Token).ConfigureAwait(false);
                 if (_cancelOnDispose.IsCancellationRequested)
                     return;
                 Store.StoreIncoming(message);
+                if (message.QueueString is { } queueName)
+                    NotifyIncoming(queueName, outOfOrder: true);
             }
             catch (OperationCanceledException)
             {
@@ -258,18 +361,13 @@ public class Queue : IDisposable, IAsyncDisposable
     /// <summary>
     /// Sends multiple messages to their respective destinations.
     /// </summary>
-    /// <param name="messages">The messages to send.</param>
-    /// <remarks>
-    /// Each message must have its Destination property set to specify where it should be sent.
-    /// The messages are persisted in the outgoing message store before sending to ensure
-    /// delivery even if the application crashes or is restarted.
-    /// </remarks>
     public void Send(params ReadOnlySpan<Message> messages)
     {
         _logger.QueueSendBatch(messages.Length);
         try
         {
             Store.StoreOutgoing(messages);
+            _sender.NotifyOutgoing();
         }
         catch (Exception ex)
         {
@@ -280,18 +378,13 @@ public class Queue : IDisposable, IAsyncDisposable
     /// <summary>
     /// Sends a single message to its destination.
     /// </summary>
-    /// <param name="message">The message to send.</param>
-    /// <remarks>
-    /// The message must have its Destination property set to specify where it should be sent.
-    /// The message is persisted in the outgoing message store before sending to ensure
-    /// delivery even if the application crashes or is restarted.
-    /// </remarks>
     public void Send(Message message)
     {
         _logger.QueueSend(message.Id);
         try
         {
             Store.StoreOutgoing(message);
+            _sender.NotifyOutgoing();
         }
         catch (Exception ex)
         {
@@ -302,14 +395,6 @@ public class Queue : IDisposable, IAsyncDisposable
     /// <summary>
     /// Schedules a message to be available for processing at a specific time.
     /// </summary>
-    /// <param name="message">The message to delay.</param>
-    /// <param name="time">The time when the message should become available.</param>
-    /// <remarks>
-    /// The message will not be available for receipt until the specified time is reached.
-    /// This is implemented by calculating the time span between now and the target time.
-    /// This method does not persist the delay information, so if the queue is restarted
-    /// before the target time, the message may be processed earlier than expected.
-    /// </remarks>
     public void ReceiveLater(Message message, DateTimeOffset time)
     {
         ReceiveLater(message, time - DateTimeOffset.Now);
@@ -318,33 +403,16 @@ public class Queue : IDisposable, IAsyncDisposable
     /// <summary>
     /// Releases all resources used by the queue.
     /// </summary>
-    /// <remarks>
-    /// This method performs a clean shutdown of the queue by:
-    /// 1. Canceling all ongoing operations
-    /// 2. Completing message channels to prevent new messages
-    /// 3. Waiting for tasks to complete with a timeout
-    /// 4. Disposing the sender, receiver, and message store components
-    /// 
-    /// The method attempts to gracefully shut down all components but includes
-    /// timeout logic to prevent hanging indefinitely if a component fails to
-    /// respond to cancellation in a timely manner.
-    /// </remarks>
     public void Dispose()
     {
         _logger.QueueDispose();
 
         try
         {
-            // First signal cancellation to stop all tasks
             _cancelOnDispose.Cancel();
-            
-            // Complete the channels to prevent new messages
-            _receivingChannel.Writer.TryComplete();
-            
-            // Give tasks time to respond to cancellation
+
             try
             {
-                // Use a timeout to avoid hanging indefinitely
                 if (_sendingTask != null && _receivingTask != null)
                 {
                     var completedTask = Task.WhenAll(_sendingTask, _receivingTask).Wait(TimeSpan.FromSeconds(5));
@@ -362,13 +430,9 @@ public class Queue : IDisposable, IAsyncDisposable
             {
                 _logger.QueueTasksDisposeException(ex);
             }
-            
-            // Now dispose components in correct order
-            // Dispose sender and receiver first as they might be using the store
+
             _sender?.Dispose();
             _receiver?.Dispose();
-            
-            // Finally dispose the store and cancellation token
             Store?.Dispose();
             _cancelOnDispose?.Dispose();
         }
@@ -382,29 +446,14 @@ public class Queue : IDisposable, IAsyncDisposable
     /// <summary>
     /// Asynchronously releases all resources used by the queue.
     /// </summary>
-    /// <remarks>
-    /// This method performs a clean shutdown of the queue by:
-    /// 1. Canceling all ongoing operations
-    /// 2. Completing message channels to prevent new messages
-    /// 3. Asynchronously waiting for tasks to complete with a timeout
-    /// 4. Disposing the sender, receiver, and message store components
-    ///
-    /// Unlike <see cref="Dispose"/>, this method does not block a thread while waiting
-    /// for tasks to complete, making it more efficient in async contexts.
-    /// </remarks>
     public async ValueTask DisposeAsync()
     {
         _logger.QueueDispose();
 
         try
         {
-            // First signal cancellation to stop all tasks
             await _cancelOnDispose.CancelAsync().ConfigureAwait(false);
 
-            // Complete the channels to prevent new messages
-            _receivingChannel.Writer.TryComplete();
-
-            // Give tasks time to respond to cancellation (async wait)
             if (_sendingTask != null && _receivingTask != null)
             {
                 using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
@@ -416,12 +465,11 @@ public class Queue : IDisposable, IAsyncDisposable
                 }
                 catch (OperationCanceledException ex) when (ex.CancellationToken == timeoutCts.Token)
                 {
-                    // Timeout waiting for tasks to complete
                     _logger.QueueTasksTimeout();
                 }
                 catch (OperationCanceledException)
                 {
-                    // TaskCanceledException from inner tasks is expected during disposal - don't log
+                    // Expected during disposal
                 }
                 catch (Exception ex)
                 {
@@ -429,12 +477,8 @@ public class Queue : IDisposable, IAsyncDisposable
                 }
             }
 
-            // Now dispose components in correct order
-            // Dispose sender and receiver first as they might be using the store
             _sender?.Dispose();
             _receiver?.Dispose();
-
-            // Finally dispose the store and cancellation token
             Store?.Dispose();
             _cancelOnDispose?.Dispose();
         }

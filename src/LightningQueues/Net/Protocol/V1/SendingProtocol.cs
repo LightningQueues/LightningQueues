@@ -3,7 +3,6 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
-using System.IO.Pipelines;
 using System.Linq;
 using System.Net;
 using System.Runtime.Serialization;
@@ -19,135 +18,141 @@ namespace LightningQueues.Net.Protocol.V1;
 public class SendingProtocol(IMessageStore store, IStreamSecurity security, IMessageSerializer serializer, ILogger logger)
     : ProtocolBase(logger), ISendingProtocol
 {
+    public async ValueTask<Stream> SecureStreamAsync(Uri destination, Stream stream)
+    {
+        return await security.Apply(destination, stream).ConfigureAwait(false);
+    }
+
     public async ValueTask SendAsync(Uri destination, Stream stream, List<Message> batch, CancellationToken token)
     {
-        using var doneCancellation = new CancellationTokenSource();
-        using var linkedCancel = CancellationTokenSource.CreateLinkedTokenSource(doneCancellation.Token, token);
+        var secured = await security.Apply(destination, stream).ConfigureAwait(false);
+        var memory = serializer.ToMemory(batch);
+
+        // Coalesce length prefix and payload into a single write
+        var totalFrameLength = sizeof(int) + memory.Length;
+        var sendBuffer = ArrayPool<byte>.Shared.Rent(totalFrameLength);
         try
         {
-            await SendAsyncImpl(destination, stream, batch, linkedCancel.Token).ConfigureAwait(false);
+            BinaryPrimitives.WriteInt32LittleEndian(sendBuffer, memory.Length);
+            memory.Span.CopyTo(sendBuffer.AsSpan(sizeof(int)));
+
+            Logger.SenderWritingMessageBatch();
+            await secured.WriteAsync(sendBuffer.AsMemory(0, totalFrameLength), token).ConfigureAwait(false);
+            Logger.SenderSuccessfullyWroteMessageBatch();
         }
         finally
         {
-            await doneCancellation.CancelAsync().ConfigureAwait(false);
+            ArrayPool<byte>.Shared.Return(sendBuffer);
         }
-    }
 
-    private async ValueTask SendAsyncImpl(Uri destination, Stream stream, List<Message> messages, CancellationToken token)
-    {
-        stream = await security.Apply(destination, stream).ConfigureAwait(false);
-        
-        var memory = serializer.ToMemory(messages);
-
-        var lengthBuffer = ArrayPool<byte>.Shared.Rent(sizeof(int));
-        try
-        {
-            BinaryPrimitives.WriteInt32LittleEndian(lengthBuffer, memory.Length);
-            await stream.WriteAsync(lengthBuffer.AsMemory(0, sizeof(int)), token).ConfigureAwait(false);
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(lengthBuffer);
-        }
-        Logger.SenderWritingMessageBatch();
-        await stream.WriteAsync(memory, token).ConfigureAwait(false);
-        Logger.SenderSuccessfullyWroteMessageBatch();
-        var pipe = new Pipe();
-        var receiveTask = ReceiveIntoBuffer(pipe.Writer, stream, token);
-        await ReadReceived(pipe.Reader, token).ConfigureAwait(false);
+        await ReadReceivedDirectAsync(secured, token).ConfigureAwait(false);
         Logger.SenderSuccessfullyReadReceived();
-        var acknowledgeTask = WriteAcknowledgement(stream, token);
-        await Task.WhenAny(acknowledgeTask.AsTask(), receiveTask.AsTask()).ConfigureAwait(false);
+        await secured.WriteAsync(Constants.AcknowledgedMemory, token).ConfigureAwait(false);
         Logger.SenderSuccessfullyWroteAcknowledgement();
-        store.SuccessfullySent(messages);
+        store.SuccessfullySent(batch);
         Logger.SenderStorageSuccessfullySent();
-    }
-
-    private static async ValueTask ReadReceived(PipeReader reader, CancellationToken token)
-    {
-        var result = await reader.ReadAtLeastAsync(Constants.ReceivedBuffer.Length, token).ConfigureAwait(false);
-        var buffer = result.Buffer;
-        if (SequenceEqual(ref buffer, Constants.ReceivedBuffer))
-        {
-            return;
-        }
-        if (SequenceEqual(ref buffer, Constants.SerializationFailureBuffer))
-        {
-            throw new SerializationException("The destination returned serialization error");
-        }
-        if (SequenceEqual(ref buffer, Constants.QueueDoesNotExistBuffer))
-        {
-            throw new QueueDoesNotExistException("Destination queue does not exist.");
-        }
-
-        throw new ProtocolViolationException("Unexpected outcome from send operation");
-    }
-
-    private static async ValueTask WriteAcknowledgement(Stream stream, CancellationToken token)
-    {
-        await stream.WriteAsync(Constants.AcknowledgedMemory, token).ConfigureAwait(false);
     }
 
     public async ValueTask SendRawAsync(Uri destination, Stream stream, List<RawOutgoingMessage> rawMessages, CancellationToken token)
     {
-        using var doneCancellation = new CancellationTokenSource();
-        using var linkedCancel = CancellationTokenSource.CreateLinkedTokenSource(doneCancellation.Token, token);
-        try
-        {
-            await SendRawAsyncImpl(destination, stream, rawMessages, linkedCancel.Token).ConfigureAwait(false);
-        }
-        finally
-        {
-            await doneCancellation.CancelAsync().ConfigureAwait(false);
-        }
+        var secured = await security.Apply(destination, stream).ConfigureAwait(false);
+        await SendRawOnSecuredStreamAsync(destination, secured, rawMessages, token).ConfigureAwait(false);
     }
 
-    private async ValueTask SendRawAsyncImpl(Uri destination, Stream stream, List<RawOutgoingMessage> rawMessages, CancellationToken token)
+    public async ValueTask SendRawOnSecuredStreamAsync(Uri destination, Stream securedStream, List<RawOutgoingMessage> rawMessages, CancellationToken token)
     {
-        stream = await security.Apply(destination, stream).ConfigureAwait(false);
-
         // Calculate total payload size: 4-byte count + sum of all message sizes
-        var totalSize = sizeof(int);
-        foreach (var msg in rawMessages)
+        var payloadSize = sizeof(int);
+        for (var i = 0; i < rawMessages.Count; i++)
         {
-            totalSize += msg.FullMessage.Length;
+            payloadSize += rawMessages[i].FullMessage.Length;
         }
 
-        Logger.SenderWritingMessageBatch();
-
-        // Write length prefix and message count in a single buffer/write
-        var headerBuffer = ArrayPool<byte>.Shared.Rent(sizeof(int) * 2);
+        var totalFrameSize = sizeof(int) + payloadSize;
+        var sendBuffer = ArrayPool<byte>.Shared.Rent(totalFrameSize);
         try
         {
-            BinaryPrimitives.WriteInt32LittleEndian(headerBuffer, totalSize);
-            BinaryPrimitives.WriteInt32LittleEndian(headerBuffer.AsSpan(sizeof(int)), rawMessages.Count);
-            await stream.WriteAsync(headerBuffer.AsMemory(0, sizeof(int) * 2), token).ConfigureAwait(false);
+            // Write [payloadSize][count][msg0][msg1]... into a single contiguous buffer
+            BinaryPrimitives.WriteInt32LittleEndian(sendBuffer, payloadSize);
+            BinaryPrimitives.WriteInt32LittleEndian(sendBuffer.AsSpan(sizeof(int)), rawMessages.Count);
+
+            var offset = sizeof(int) * 2;
+            for (var i = 0; i < rawMessages.Count; i++)
+            {
+                var span = rawMessages[i].FullMessage.Span;
+                span.CopyTo(sendBuffer.AsSpan(offset));
+                offset += span.Length;
+            }
+
+            Logger.SenderWritingMessageBatch();
+            await securedStream.WriteAsync(sendBuffer.AsMemory(0, totalFrameSize), token).ConfigureAwait(false);
+            Logger.SenderSuccessfullyWroteMessageBatch();
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(headerBuffer);
+            ArrayPool<byte>.Shared.Return(sendBuffer);
         }
 
-        // Write each message's raw bytes directly (no re-serialization)
-        foreach (var msg in rawMessages)
-        {
-            await stream.WriteAsync(msg.FullMessage, token).ConfigureAwait(false);
-        }
-
-        Logger.SenderSuccessfullyWroteMessageBatch();
-
-        // Wait for acknowledgment
-        var pipe = new Pipe();
-        var receiveTask = ReceiveIntoBuffer(pipe.Writer, stream, token);
-        await ReadReceived(pipe.Reader, token).ConfigureAwait(false);
+        await ReadReceivedDirectAsync(securedStream, token).ConfigureAwait(false);
         Logger.SenderSuccessfullyReadReceived();
 
-        var acknowledgeTask = WriteAcknowledgement(stream, token);
-        await Task.WhenAny(acknowledgeTask.AsTask(), receiveTask.AsTask()).ConfigureAwait(false);
+        await securedStream.WriteAsync(Constants.AcknowledgedMemory, token).ConfigureAwait(false);
         Logger.SenderSuccessfullyWroteAcknowledgement();
 
         // Delete from storage using raw MessageIds
         store.SuccessfullySentByIds(rawMessages.Select(m => m.MessageId));
         Logger.SenderStorageSuccessfullySent();
+    }
+
+    public async ValueTask SendPooledGroupAsync(Uri destination, Stream securedStream, PooledOutgoingGroup group, CancellationToken token)
+    {
+        // V1 frame header: [payloadBytes + 4 (for count)][messageCount]
+        var frameBuf = group.FrameBuffer;
+        BinaryPrimitives.WriteInt32LittleEndian(frameBuf, group.PayloadBytes + sizeof(int));
+        BinaryPrimitives.WriteInt32LittleEndian(frameBuf.AsSpan(sizeof(int)), group.MessageCount);
+
+        Logger.SenderWritingMessageBatch();
+        await securedStream.WriteAsync(frameBuf.AsMemory(0, group.TotalFrameBytes), token).ConfigureAwait(false);
+        Logger.SenderSuccessfullyWroteMessageBatch();
+
+        await ReadReceivedDirectAsync(securedStream, token).ConfigureAwait(false);
+        Logger.SenderSuccessfullyReadReceived();
+
+        await securedStream.WriteAsync(Constants.AcknowledgedMemory, token).ConfigureAwait(false);
+        Logger.SenderSuccessfullyWroteAcknowledgement();
+
+        store.SuccessfullySentByFlatIds(group.FlatMessageIds, group.MessageCount);
+        Logger.SenderStorageSuccessfullySent();
+    }
+
+    private static async ValueTask ReadReceivedDirectAsync(Stream stream, CancellationToken token)
+    {
+        var responseLength = Constants.ReceivedBuffer.Length;
+        var responseBuffer = ArrayPool<byte>.Shared.Rent(responseLength);
+        try
+        {
+            try
+            {
+                await stream.ReadExactlyAsync(responseBuffer.AsMemory(0, responseLength), token).ConfigureAwait(false);
+            }
+            catch (EndOfStreamException)
+            {
+                throw new ProtocolViolationException("Unexpected outcome from send operation");
+            }
+
+            var responseSpan = responseBuffer.AsSpan(0, responseLength);
+            if (responseSpan.SequenceEqual(Constants.ReceivedBuffer))
+                return;
+            if (responseSpan.SequenceEqual(Constants.SerializationFailureBuffer))
+                throw new SerializationException("The destination returned serialization error");
+            if (responseSpan.SequenceEqual(Constants.QueueDoesNotExistBuffer))
+                throw new QueueDoesNotExistException("Destination queue does not exist.");
+
+            throw new ProtocolViolationException("Unexpected outcome from send operation");
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(responseBuffer);
+        }
     }
 }

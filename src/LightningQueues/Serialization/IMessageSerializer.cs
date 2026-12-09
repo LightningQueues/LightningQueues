@@ -56,4 +56,31 @@ public interface IMessageSerializer
     /// individual messages from storage.
     /// </remarks>
     Message ToMessage(ReadOnlySpan<byte> buffer);
+
+    /// <summary>
+    /// Gets the wire/storage binary format version produced by this serializer (1 = legacy V1, 2 = unified V2).
+    /// </summary>
+    int FormatVersion => 1;
+
+    /// <summary>
+    /// Extracts outgoing routing metadata from a single serialized message without full deserialization.
+    /// </summary>
+    RawOutgoingMessage ReadOutgoingRouting(ReadOnlyMemory<byte> rawBytes)
+        => WireFormatReader.ReadOutgoingMessage(rawBytes);
+
+    /// <summary>
+    /// Splits a wire batch buffer ([4-byte count][messages...]) into individual raw message slices.
+    /// </summary>
+    int SplitBatch(byte[] batchArray, int offset, int length, RawMessageInfo[] output)
+        => WireFormatSplitter.SplitBatch(batchArray, offset, length, output);
+
+    /// <summary>
+    /// Zero-allocation routing metadata extraction directly from an LMDB mmap span or network buffer.
+    /// </summary>
+    bool TryReadRoutingSpans(
+        ReadOnlySpan<byte> rawMessage,
+        out ReadOnlySpan<byte> messageId,
+        out ReadOnlySpan<byte> queueUtf8,
+        out ReadOnlySpan<byte> destinationUtf8)
+        => WireFormatReader.TryReadRoutingSpans(rawMessage, out messageId, out queueUtf8, out destinationUtf8);
 }

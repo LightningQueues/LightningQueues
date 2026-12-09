@@ -49,7 +49,8 @@ public class MessageSerializer : IMessageSerializer
         try
         {
             WriteMessages(writer, messages);
-            return writer.WrittenMemory;
+            // Return an owned copy so async callers are safe across awaits after ReturnWriter
+            return writer.WrittenSpan.ToArray();
         }
         finally
         {

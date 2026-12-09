@@ -45,11 +45,9 @@ public class TestBase
       Func<Queue, CancellationToken, Task> scenario, TimeSpan timeout, string queueName = "test")
    {
       using var cancellation = new CancellationTokenSource(timeout);
-      var serializer = new MessageSerializer();
       using var env = LightningEnvironment();
       var queueConfiguration = new QueueConfiguration()
          .WithDefaultsForTest(Console)
-         .SerializeWith(serializer)
          .StoreWithLmdb(() => env);
       queueBuilder(queueConfiguration);
       using var queue = queueConfiguration.BuildAndStartQueue(queueName);

@@ -1,6 +1,8 @@
-﻿using System.Collections.Generic;
+﻿using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 
 namespace LightningQueues.Net;
@@ -32,4 +34,25 @@ public interface IReceivingProtocol
     /// for graceful shutdown or timeout handling.
     /// </remarks>
     Task<IList<Message>> ReceiveMessagesAsync(Stream stream, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Processes one or more message batches over a persistent connection until EOF or cancellation.
+    /// When <paramref name="receivedChannel"/> is null, implementations can skip deserialization
+    /// and notify <paramref name="onQueueReceived"/> directly after persisting raw wire bytes.
+    /// </summary>
+    async ValueTask ReceiveConnectionAsync(
+        Stream stream,
+        ChannelWriter<Message>? receivedChannel,
+        Action<string>? onQueueReceived,
+        CancellationToken cancellationToken)
+    {
+        var messages = await ReceiveMessagesAsync(stream, cancellationToken).ConfigureAwait(false);
+        foreach (var msg in messages)
+        {
+            if (receivedChannel is not null)
+                await receivedChannel.WriteAsync(msg, cancellationToken).ConfigureAwait(false);
+            if (onQueueReceived is not null && msg.QueueString is { } queueName)
+                onQueueReceived(queueName);
+        }
+    }
 }

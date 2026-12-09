@@ -88,6 +88,20 @@ public interface IMessageStore : IDisposable
     /// This method is typically used to clean up messages that are no longer needed.
     /// </remarks>
     void DeleteIncoming(params IEnumerable<Message> messages);
+
+    /// <summary>
+    /// Deletes a batch of incoming messages known to belong to <paramref name="queueName"/>
+    /// in a single storage write transaction with one database lookup.
+    /// </summary>
+    void DeleteIncomingByQueue(string queueName, ReadOnlySpan<Message> messages)
+    {
+        if (messages.IsEmpty)
+            return;
+        using var tx = BeginTransaction();
+        foreach (var msg in messages)
+            SuccessfullyReceived(tx, msg);
+        tx.Commit();
+    }
     
     /// <summary>
     /// Retrieves all persisted incoming messages for a specified queue.
@@ -99,6 +113,68 @@ public interface IMessageStore : IDisposable
     /// received messages that have not yet been processed.
     /// </remarks>
     IEnumerable<Message> PersistedIncoming(string queueName);
+
+    /// <summary>
+    /// Reads up to <paramref name="destination"/>.Length persisted incoming messages directly into a caller-owned span
+    /// (e.g. rented from ArrayPool&lt;Message&gt;) without allocating a List or LOH array.
+    /// </summary>
+    int ReadIncomingBatch(
+        string queueName,
+        Span<Message> destination,
+        ReadOnlySpan<byte> previousFirstKey,
+        ReadOnlySpan<byte> previousLastKey,
+        Span<byte> firstKeyBuffer,
+        Span<byte> lastKeyBuffer)
+    {
+        var list = new List<Message>(destination.Length);
+        var count = ReadIncomingBatch(queueName, list, destination.Length, previousFirstKey, previousLastKey, firstKeyBuffer, lastKeyBuffer);
+        for (var i = 0; i < count; i++)
+            destination[i] = list[i];
+        return count;
+    }
+
+    /// <summary>
+    /// Reads up to <paramref name="maxCount"/> persisted incoming messages into <paramref name="destination"/>,
+    /// releasing storage locks immediately before returning.
+    /// If <paramref name="previousFirstKey"/> is still at the head of the queue (consumer did not delete it),
+    /// resumes strictly after <paramref name="previousLastKey"/>; otherwise reads from the head so
+    /// deleted batches and out-of-order/multi-producer arrivals are always delivered immediately.
+    /// </summary>
+    int ReadIncomingBatch(
+        string queueName,
+        List<Message> destination,
+        int maxCount,
+        ReadOnlySpan<byte> previousFirstKey,
+        ReadOnlySpan<byte> previousLastKey,
+        Span<byte> firstKeyBuffer,
+        Span<byte> lastKeyBuffer)
+    {
+        var count = 0;
+        var skipUntilAfterLast = false;
+        var checkedFirst = false;
+        Span<byte> keyBuf = stackalloc byte[16];
+        foreach (var msg in PersistedIncoming(queueName))
+        {
+            msg.Id.MessageIdentifier.TryWriteBytes(keyBuf);
+            if (!checkedFirst)
+            {
+                checkedFirst = true;
+                if (previousFirstKey.Length == 16 && previousLastKey.Length == 16 && keyBuf.SequenceEqual(previousFirstKey))
+                    skipUntilAfterLast = true;
+            }
+            if (skipUntilAfterLast && keyBuf.SequenceCompareTo(previousLastKey) <= 0)
+                continue;
+
+            destination.Add(msg);
+            if (count == 0 && firstKeyBuffer.Length >= 16)
+                keyBuf.CopyTo(firstKeyBuffer);
+            if (lastKeyBuffer.Length >= 16)
+                keyBuf.CopyTo(lastKeyBuffer);
+            if (++count >= maxCount)
+                break;
+        }
+        return count;
+    }
     
     /// <summary>
     /// Retrieves all persisted outgoing messages.
@@ -149,6 +225,16 @@ public interface IMessageStore : IDisposable
     /// after successful processing.
     /// </remarks>
     void SuccessfullyReceived(LmdbTransaction transaction, Message message);
+
+    /// <summary>
+    /// Removes a single successfully received message directly without allocating an <see cref="LmdbTransaction"/> wrapper.
+    /// </summary>
+    void SuccessfullyReceived(Message message)
+    {
+        using var tx = BeginTransaction();
+        SuccessfullyReceived(tx, message);
+        tx.Commit();
+    }
     
     /// <summary>
     /// Stores an outgoing message using an existing transaction.
@@ -224,6 +310,75 @@ public interface IMessageStore : IDisposable
     {
         // Default implementation: not supported
         throw new NotSupportedException("Raw MessageId deletion requires LmdbMessageStore");
+    }
+
+    /// <summary>
+    /// Marks messages as successfully sent using a contiguous flat buffer of 16-byte MessageIds.
+    /// Eliminates per-message ReadOnlyMemory and LINQ allocations.
+    /// </summary>
+    void SuccessfullySentByFlatIds(ReadOnlySpan<byte> flatMessageIds, int count)
+    {
+        var list = new List<ReadOnlyMemory<byte>>(count);
+        for (var i = 0; i < count; i++)
+        {
+            list.Add(flatMessageIds.Slice(i * 16, 16).ToArray());
+        }
+        SuccessfullySentByIds(list);
+    }
+
+    /// <summary>
+    /// Reads up to <paramref name="maxMessages"/> (and <paramref name="maxBytes"/>) outgoing messages
+    /// grouped by (DestinationUri, Queue) directly into pooled contiguous frame buffers.
+    /// Optionally resumes strictly after <paramref name="afterKey"/> (16-byte MessageIdentifier) to support pipelining.
+    /// Returns total number of messages read across all groups.
+    /// </summary>
+    int ReadOutgoingGroups(
+        List<PooledOutgoingGroup> groups,
+        int maxMessages,
+        int maxBytes,
+        int frameHeaderOffset,
+        ReadOnlySpan<byte> afterKey,
+        Span<byte> lastKeyBuffer)
+    {
+        var total = 0;
+        var totalBytes = 0;
+        var hasAfterKey = afterKey.Length == 16;
+
+        foreach (var raw in PersistedOutgoingRaw())
+        {
+            if (hasAfterKey && raw.MessageId.Span.SequenceCompareTo(afterKey) <= 0)
+                continue;
+
+            var destSpan = raw.DestinationUriBytes.Span;
+            var queueSpan = raw.QueueNameBytes.Span;
+
+            PooledOutgoingGroup? target = null;
+            for (var i = 0; i < groups.Count; i++)
+            {
+                if (groups[i].MatchesRoute(destSpan, queueSpan))
+                {
+                    target = groups[i];
+                    break;
+                }
+            }
+
+            if (target is null)
+            {
+                target = new PooledOutgoingGroup(destSpan, queueSpan, frameHeaderOffset);
+                groups.Add(target);
+            }
+
+            target.AppendRawMessage(raw.MessageId.Span, raw.FullMessage.Span);
+            if (lastKeyBuffer.Length >= 16)
+                raw.MessageId.Span[..16].CopyTo(lastKeyBuffer);
+
+            total++;
+            totalBytes += raw.FullMessage.Length;
+            if (total >= maxMessages || totalBytes >= maxBytes)
+                break;
+        }
+
+        return total;
     }
     
     /// <summary>

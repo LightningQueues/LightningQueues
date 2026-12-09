@@ -14,7 +14,7 @@ namespace LightningQueues;
 /// This timestamp-first ordering enables LMDB's MDB_APPEND optimization for
 /// sequential key inserts, providing ~2x faster storage performance.
 /// </remarks>
-public record MessageId
+public readonly record struct MessageId
 {
     private static readonly Guid InstanceId = GenerateGuidComb();
     private static readonly long BaseDateTicks = new DateTime(1900, 1, 1).Ticks;
@@ -77,14 +77,12 @@ public record MessageId
     /// </remarks>
     private static Guid GenerateGuidComb()
     {
-        var guid = Guid.NewGuid();
-        var now = DateTime.UtcNow;
+        var nowTicks = DateTime.UtcNow.Ticks;
         Span<byte> guidArray = stackalloc byte[16];
-        guid.TryWriteBytes(guidArray);
 
-        // Get the days and milliseconds which will be used to build the byte string
-        var days = (ushort)(new TimeSpan(now.Ticks - BaseDateTicks).Days);
-        var msecs = (uint)now.TimeOfDay.TotalMilliseconds;
+        // Get days and milliseconds since 1900-01-01 using fast integer arithmetic
+        var days = (ushort)((nowTicks - BaseDateTicks) / TimeSpan.TicksPerDay);
+        var msecs = (uint)((nowTicks % TimeSpan.TicksPerDay) / TimeSpan.TicksPerMillisecond);
 
         // Combine days and msecs into a single timestamp for atomic comparison
         var timestamp = ((long)days << 32) | msecs;
@@ -96,25 +94,22 @@ public record MessageId
             var lastTs = Interlocked.Read(ref _lastTimestamp);
             if (timestamp > lastTs)
             {
-                // New millisecond - try to reset counter
                 if (Interlocked.CompareExchange(ref _lastTimestamp, timestamp, lastTs) == lastTs)
                 {
                     Interlocked.Exchange(ref _counter, 0);
-                    counter = 0; // We got the first slot
+                    counter = 0;
                     break;
                 }
-                // Another thread beat us, retry
             }
             else
             {
-                // Same or earlier millisecond - increment counter
                 counter = Interlocked.Increment(ref _counter);
                 if (counter <= ushort.MaxValue)
                     break;
-                // Counter overflow - spin wait for next millisecond
                 Thread.SpinWait(1);
-                now = DateTime.UtcNow;
-                msecs = (uint)now.TimeOfDay.TotalMilliseconds;
+                nowTicks = DateTime.UtcNow.Ticks;
+                days = (ushort)((nowTicks - BaseDateTicks) / TimeSpan.TicksPerDay);
+                msecs = (uint)((nowTicks % TimeSpan.TicksPerDay) / TimeSpan.TicksPerMillisecond);
                 timestamp = ((long)days << 32) | msecs;
             }
         }
@@ -124,7 +119,8 @@ public record MessageId
         BinaryPrimitives.WriteUInt32BigEndian(guidArray[2..], msecs);
         BinaryPrimitives.WriteUInt16BigEndian(guidArray[6..], (ushort)counter);
 
-        // Bytes 8-15 retain random values from Guid.NewGuid() for uniqueness
+        // Bytes 8-15: fast thread-local PRNG avoids OS CSPRNG syscall (Guid.NewGuid) per message
+        BinaryPrimitives.WriteInt64LittleEndian(guidArray[8..], Random.Shared.NextInt64());
 
         return new Guid(guidArray);
     }

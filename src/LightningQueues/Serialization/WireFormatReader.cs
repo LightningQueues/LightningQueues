@@ -90,6 +90,60 @@ public static class WireFormatReader
     }
 
     /// <summary>
+    /// Zero-allocation routing extraction directly from a ReadOnlySpan (e.g. LMDB mmap span).
+    /// </summary>
+    public static bool TryReadRoutingSpans(
+        ReadOnlySpan<byte> span,
+        out ReadOnlySpan<byte> messageId,
+        out ReadOnlySpan<byte> queueUtf8,
+        out ReadOnlySpan<byte> destinationUtf8)
+    {
+        try
+        {
+            var pos = 16; // Skip SourceInstanceId
+            var messageIdStart = pos;
+            pos += 16;
+
+            var queueNameLength = Read7BitEncodedInt(span, ref pos);
+            var queueNameStart = pos;
+            pos += queueNameLength;
+
+            var subQueueLength = Read7BitEncodedInt(span, ref pos);
+            pos += subQueueLength;
+
+            pos += 8; // SentAt
+
+            var headerCount = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(pos));
+            pos += 4;
+            for (var h = 0; h < headerCount; h++)
+            {
+                var keyLength = Read7BitEncodedInt(span, ref pos);
+                pos += keyLength;
+                var valueLength = Read7BitEncodedInt(span, ref pos);
+                pos += valueLength;
+            }
+
+            var dataLength = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(pos));
+            pos += 4 + dataLength;
+
+            var destUriLength = Read7BitEncodedInt(span, ref pos);
+            var destUriStart = pos;
+
+            messageId = span.Slice(messageIdStart, 16);
+            queueUtf8 = span.Slice(queueNameStart, queueNameLength);
+            destinationUtf8 = span.Slice(destUriStart, destUriLength);
+            return true;
+        }
+        catch
+        {
+            messageId = default;
+            queueUtf8 = default;
+            destinationUtf8 = default;
+            return false;
+        }
+    }
+
+    /// <summary>
     /// Extracts routing information from a single serialized message backed by an array.
     /// </summary>
     /// <param name="messageArray">Array containing the message bytes</param>

@@ -52,4 +52,35 @@ public interface ISendingProtocol
     /// The rawMessages contain the complete wire-format bytes and MessageIds for deletion after send.
     /// </remarks>
     ValueTask SendRawAsync(Uri destination, Stream stream, List<RawOutgoingMessage> rawMessages, CancellationToken token);
+
+    /// <summary>
+    /// Number of bytes reserved at the beginning of a <see cref="Storage.PooledOutgoingGroup.FrameBuffer"/>
+    /// for this protocol's batch frame header (8 for V1, 14 for V2).
+    /// </summary>
+    int FrameHeaderSize => sizeof(int) * 2;
+
+    /// <summary>
+    /// Indicates whether this protocol supports sliding-window batch pipelining over a persistent connection.
+    /// </summary>
+    bool SupportsPipelining => false;
+
+    /// <summary>
+    /// Applies transport security (e.g. TLS handshake) once per persistent connection.
+    /// </summary>
+    ValueTask<Stream> SecureStreamAsync(Uri destination, Stream stream) => ValueTask.FromResult(stream);
+
+    /// <summary>
+    /// Sends pre-serialized raw messages over an already-secured persistent stream without re-applying security.
+    /// </summary>
+    ValueTask SendRawOnSecuredStreamAsync(Uri destination, Stream securedStream, List<RawOutgoingMessage> rawMessages, CancellationToken token)
+        => SendRawAsync(destination, securedStream, rawMessages, token);
+
+    /// <summary>
+    /// Sends a pre-packed contiguous <see cref="Storage.PooledOutgoingGroup"/> copied straight from LMDB mmap
+    /// over an already-secured stream with a single WriteAsync and zero per-message allocations.
+    /// </summary>
+    ValueTask SendPooledGroupAsync(Uri destination, Stream securedStream, Storage.PooledOutgoingGroup group, CancellationToken token)
+    {
+        throw new NotSupportedException("SendPooledGroupAsync is not implemented by this protocol");
+    }
 }

@@ -1,0 +1,87 @@
+using System;
+
+namespace LightningQueues;
+
+/// <summary>
+/// Represents a batch of received messages that can be processed and acknowledged
+/// together in a single LMDB write transaction for maximum consumer throughput.
+/// </summary>
+public sealed class MessageBatchContext
+{
+    private readonly Queue _queue;
+    private readonly string _queueName;
+    private Message[] _messages;
+    private int _count;
+    private bool _ackAll;
+    private bool[]? _individualAck;
+
+    internal MessageBatchContext(Queue queue, string queueName, Message[] messages, int count)
+    {
+        _queue = queue;
+        _queueName = queueName;
+        _messages = messages;
+        _count = count;
+    }
+
+    internal void Reset(Message[] messages, int count)
+    {
+        _messages = messages;
+        _count = count;
+        _ackAll = false;
+        if (_individualAck is not null)
+            Array.Clear(_individualAck);
+    }
+
+    /// <summary>
+    /// Gets the messages in this batch.
+    /// </summary>
+    public ReadOnlyMemory<Message> Messages => _messages.AsMemory(0, _count);
+
+    /// <summary>
+    /// Gets the number of messages in this batch.
+    /// </summary>
+    public int Count => _count;
+
+    /// <summary>
+    /// Marks every message in this batch as successfully received.
+    /// </summary>
+    public void SuccessfullyReceivedAll()
+    {
+        _ackAll = true;
+    }
+
+    /// <summary>
+    /// Marks a specific message in this batch by index as successfully received.
+    /// </summary>
+    public void SuccessfullyReceived(int index)
+    {
+        if ((uint)index >= (uint)_count)
+            throw new ArgumentOutOfRangeException(nameof(index));
+        if (_individualAck is null || _individualAck.Length < _count)
+            _individualAck = new bool[_count];
+        _individualAck[index] = true;
+    }
+
+    /// <summary>
+    /// Commits all acknowledgments for this batch in a single storage write transaction.
+    /// </summary>
+    public void CommitChanges()
+    {
+        if (_ackAll)
+        {
+            _queue.Store.DeleteIncomingByQueue(_queueName, _messages.AsSpan(0, _count));
+            return;
+        }
+
+        if (_individualAck is null)
+            return;
+
+        using var tx = _queue.Store.BeginTransaction();
+        for (var i = 0; i < _count; i++)
+        {
+            if (_individualAck[i])
+                _queue.Store.SuccessfullyReceived(tx, _messages[i]);
+        }
+        tx.Commit();
+    }
+}

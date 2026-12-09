@@ -222,13 +222,10 @@ public readonly struct FixedHeaders
     private const string SentAttemptsKey = "sent-attempts";
 
     // Cache common sent attempt values to avoid string allocations
-    private static readonly ReadOnlyMemory<char>[] CachedSentAttempts =
+    private static readonly string[] CachedSentAttempts =
     [
-        "0".AsMemory(), "1".AsMemory(), "2".AsMemory(), "3".AsMemory(), "4".AsMemory(),
-        "5".AsMemory(), "6".AsMemory(), "7".AsMemory(), "8".AsMemory(), "9".AsMemory(),
-        "10".AsMemory()
+        "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10"
     ];
-    private static readonly ReadOnlyMemory<char> SentAttemptsKeyMemory = SentAttemptsKey.AsMemory();
 
     [InlineArray(MaxHeaders)]
     private struct HeaderBuffer
@@ -239,12 +236,14 @@ public readonly struct FixedHeaders
     private readonly HeaderBuffer _headers;
     private readonly byte _count;
 
-    private readonly struct HeaderEntry(ReadOnlyMemory<char> key, ReadOnlyMemory<char> value)
+    // 16 bytes per entry (string? + string?) instead of 32 bytes (ReadOnlyMemory<char> x 2),
+    // shrinking FixedHeaders from 136 bytes to 72 bytes on every Message struct.
+    private readonly struct HeaderEntry(string? key, string? value)
     {
-        public readonly ReadOnlyMemory<char> Key = key;
-        public readonly ReadOnlyMemory<char> Value = value;
+        public readonly string? Key = key;
+        public readonly string? Value = value;
 
-        public bool IsEmpty => Key.IsEmpty;
+        public bool IsEmpty => string.IsNullOrEmpty(Key);
     }
 
     private FixedHeaders(HeaderBuffer headers, byte count)
@@ -263,7 +262,7 @@ public readonly struct FixedHeaders
         foreach (var kvp in headers)
         {
             if (index >= MaxHeaders) break;
-            buffer[index] = new HeaderEntry(kvp.Key.AsMemory(), kvp.Value.AsMemory());
+            buffer[index] = new HeaderEntry(kvp.Key, kvp.Value);
             index++;
         }
 
@@ -278,18 +277,17 @@ public readonly struct FixedHeaders
         {
             var entry = _headers[i];
             if (!entry.IsEmpty)
-                target[entry.Key.ToString()] = entry.Value.ToString();
+                target[entry.Key!] = entry.Value ?? string.Empty;
         }
     }
 
     public int GetSentAttempts()
     {
-        var keySpan = SentAttemptsKey.AsSpan();
         for (var i = 0; i < _count; i++)
         {
             var entry = _headers[i];
-            if (entry.Key.Span.SequenceEqual(keySpan))
-                return int.TryParse(entry.Value.Span, out var val) ? val : 0;
+            if (string.Equals(entry.Key, SentAttemptsKey, StringComparison.Ordinal))
+                return int.TryParse(entry.Value, out var val) ? val : 0;
         }
 
         return 0;
@@ -297,18 +295,15 @@ public readonly struct FixedHeaders
 
     public FixedHeaders WithSentAttempts(int attempts)
     {
-        // Use cached values for common attempt counts to avoid allocations
         var attemptsStr = (uint)attempts < (uint)CachedSentAttempts.Length
             ? CachedSentAttempts[attempts]
-            : attempts.ToString().AsMemory();
+            : attempts.ToString();
 
-        var sentAttemptsKeySpan = SentAttemptsKey.AsSpan();
-        var updatedEntry = new HeaderEntry(SentAttemptsKeyMemory, attemptsStr);
+        var updatedEntry = new HeaderEntry(SentAttemptsKey, attemptsStr);
 
-        // Update existing sent-attempts header in place on a copy of the inline buffer
         for (var i = 0; i < _count; i++)
         {
-            if (!_headers[i].IsEmpty && _headers[i].Key.Span.SequenceEqual(sentAttemptsKeySpan))
+            if (!_headers[i].IsEmpty && string.Equals(_headers[i].Key, SentAttemptsKey, StringComparison.Ordinal))
             {
                 var copy = _headers;
                 copy[i] = updatedEntry;
@@ -316,7 +311,6 @@ public readonly struct FixedHeaders
             }
         }
 
-        // Not found - append if there's space
         if (_count < MaxHeaders)
         {
             var copy = _headers;
@@ -324,7 +318,6 @@ public readonly struct FixedHeaders
             return new FixedHeaders(copy, (byte)(_count + 1));
         }
 
-        // No space - return unchanged (sent-attempts will be ignored)
         return this;
     }
 
@@ -339,7 +332,7 @@ public readonly struct FixedHeaders
         {
             var entry = _headers[index];
             if (!entry.IsEmpty)
-                return (entry.Key, entry.Value);
+                return (entry.Key.AsMemory(), entry.Value.AsMemory());
         }
 
         return (default, default);
@@ -356,11 +349,41 @@ public readonly struct FixedHeaders
     {
         HeaderBuffer buffer = default;
         var count = 0;
-        if (!key0.IsEmpty) buffer[count++] = new HeaderEntry(key0, value0);
-        if (!key1.IsEmpty) buffer[count++] = new HeaderEntry(key1, value1);
-        if (!key2.IsEmpty) buffer[count++] = new HeaderEntry(key2, value2);
-        if (!key3.IsEmpty) buffer[count++] = new HeaderEntry(key3, value3);
+        if (!key0.IsEmpty) buffer[count++] = new HeaderEntry(ToStringZeroAlloc(key0), ToStringZeroAlloc(value0));
+        if (!key1.IsEmpty) buffer[count++] = new HeaderEntry(ToStringZeroAlloc(key1), ToStringZeroAlloc(value1));
+        if (!key2.IsEmpty) buffer[count++] = new HeaderEntry(ToStringZeroAlloc(key2), ToStringZeroAlloc(value2));
+        if (!key3.IsEmpty) buffer[count++] = new HeaderEntry(ToStringZeroAlloc(key3), ToStringZeroAlloc(value3));
 
         return new FixedHeaders(buffer, (byte)count);
+    }
+
+    /// <summary>
+    /// Creates FixedHeaders directly from string entries without MemoryMarshal overhead.
+    /// </summary>
+    public static FixedHeaders CreateDirect(
+        string? key0, string? value0 = null,
+        string? key1 = null, string? value1 = null,
+        string? key2 = null, string? value2 = null,
+        string? key3 = null, string? value3 = null)
+    {
+        HeaderBuffer buffer = default;
+        var count = 0;
+        if (!string.IsNullOrEmpty(key0)) buffer[count++] = new HeaderEntry(key0, value0);
+        if (!string.IsNullOrEmpty(key1)) buffer[count++] = new HeaderEntry(key1, value1);
+        if (!string.IsNullOrEmpty(key2)) buffer[count++] = new HeaderEntry(key2, value2);
+        if (!string.IsNullOrEmpty(key3)) buffer[count++] = new HeaderEntry(key3, value3);
+
+        return new FixedHeaders(buffer, (byte)count);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static string? ToStringZeroAlloc(ReadOnlyMemory<char> mem)
+    {
+        if (mem.IsEmpty)
+            return null;
+        if (MemoryMarshal.TryGetString(mem, out var text, out var start, out var length)
+            && start == 0 && length == text.Length)
+            return text;
+        return mem.ToString();
     }
 }

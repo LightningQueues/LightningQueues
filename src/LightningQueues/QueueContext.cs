@@ -5,12 +5,27 @@ namespace LightningQueues;
 
 internal sealed class QueueContext(Queue queue, Message message) : IQueueContext
 {
-    private readonly List<QueueAction> _queueActions = [];
+    private bool _successfullyReceived;
+    private List<QueueAction>? _queueActions;
 
     public void CommitChanges()
     {
+        // Zero-allocation fast path for the 99% common case: consumer only calls SuccessfullyReceived() + CommitChanges()
+        var actions = _queueActions;
+        if (actions is null)
+        {
+            if (_successfullyReceived)
+                queue.Store.SuccessfullyReceived(message);
+            return;
+        }
+
         using var transaction = queue.Store.BeginTransaction();
-        foreach (var action in _queueActions)
+        if (_successfullyReceived)
+        {
+            queue.Store.SuccessfullyReceived(transaction, message);
+        }
+
+        foreach (var action in actions)
         {
             switch (action)
             {
@@ -23,47 +38,54 @@ internal sealed class QueueContext(Queue queue, Message message) : IQueueContext
                 case MoveAction(var queueName):
                     queue.Store.MoveToQueue(transaction, queueName, message);
                     break;
-                case SuccessAction:
-                    queue.Store.SuccessfullyReceived(transaction, message);
-                    break;
                 case ReceiveLaterTimeSpanAction or ReceiveLaterDateTimeOffsetAction:
                     break;
             }
         }
         transaction.Commit();
 
-        foreach (var action in _queueActions)
+        var sentAny = false;
+        foreach (var action in actions)
         {
             switch (action)
             {
+                case SendAction:
+                    sentAny = true;
+                    break;
+                case EnqueueAction(var incoming):
+                    if (incoming.QueueString is { } incomingQueue)
+                        queue.NotifyIncoming(incomingQueue, outOfOrder: true);
+                    break;
+                case MoveAction(var queueName):
+                    queue.NotifyIncoming(queueName, outOfOrder: true);
+                    break;
                 case ReceiveLaterTimeSpanAction(var delay):
                     queue.ReceiveLater(message, delay);
                     break;
                 case ReceiveLaterDateTimeOffsetAction(var time):
                     queue.ReceiveLater(message, time);
                     break;
-                case SendAction or EnqueueAction or MoveAction or SuccessAction:
-                    break;
             }
         }
+        if (sentAny)
+            queue.NotifyOutgoing();
     }
 
-    public void Send(Message outgoing) => _queueActions.Add(new SendAction(outgoing));
+    public void Send(Message outgoing) => (_queueActions ??= new List<QueueAction>(2)).Add(new SendAction(outgoing));
 
-    public void ReceiveLater(TimeSpan timeSpan) => _queueActions.Add(new ReceiveLaterTimeSpanAction(timeSpan));
+    public void ReceiveLater(TimeSpan timeSpan) => (_queueActions ??= new List<QueueAction>(2)).Add(new ReceiveLaterTimeSpanAction(timeSpan));
 
-    public void ReceiveLater(DateTimeOffset time) => _queueActions.Add(new ReceiveLaterDateTimeOffsetAction(time));
+    public void ReceiveLater(DateTimeOffset time) => (_queueActions ??= new List<QueueAction>(2)).Add(new ReceiveLaterDateTimeOffsetAction(time));
 
-    public void SuccessfullyReceived() => _queueActions.Add(new SuccessAction());
+    public void SuccessfullyReceived() => _successfullyReceived = true;
 
-    public void MoveTo(string queueName) => _queueActions.Add(new MoveAction(queueName));
+    public void MoveTo(string queueName) => (_queueActions ??= new List<QueueAction>(2)).Add(new MoveAction(queueName));
 
-    public void Enqueue(Message incoming) => _queueActions.Add(new EnqueueAction(incoming));
+    public void Enqueue(Message incoming) => (_queueActions ??= new List<QueueAction>(2)).Add(new EnqueueAction(incoming));
 
     private readonly record struct SendAction(Message Message);
     private readonly record struct EnqueueAction(Message Message);
     private readonly record struct MoveAction(string QueueName);
-    private readonly record struct SuccessAction;
     private readonly record struct ReceiveLaterTimeSpanAction(TimeSpan Delay);
     private readonly record struct ReceiveLaterDateTimeOffsetAction(DateTimeOffset Time);
 
@@ -71,7 +93,6 @@ internal sealed class QueueContext(Queue queue, Message message) : IQueueContext
         SendAction,
         EnqueueAction,
         MoveAction,
-        SuccessAction,
         ReceiveLaterTimeSpanAction,
         ReceiveLaterDateTimeOffsetAction);
 }

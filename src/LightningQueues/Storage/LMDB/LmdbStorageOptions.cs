@@ -20,16 +20,18 @@ public class LmdbStorageOptions
 
     /// <summary>
     /// Gets or sets the environment open flags.
-    /// Default is NoLock | MapAsync for balanced performance and safety.
+    /// Default is NoThreadLocalStorage (MDB_NOTLS), enabling LMDB's native lock-free MVCC
+    /// concurrent reads across async/ThreadPool threads while maintaining full durability.
     /// </summary>
     /// <remarks>
     /// Performance flags (use with caution):
     /// - NoSync: Skip fsync on commit. Much faster but data may be lost on system crash.
-    /// - WriteMap: Use writable memory map. Faster writes but risks corruption from bugs.
+    /// - WriteMap: Use writable memory map. Faster writes; required for MapAsync to take effect.
+    /// - MapAsync: Async flushes when combined with WriteMap.
     /// - NoMetaSync: Don't sync metadata pages. Moderate speedup with less risk than NoSync.
     /// </remarks>
     public EnvironmentOpenFlags EnvironmentFlags { get; set; } =
-        EnvironmentOpenFlags.NoLock | EnvironmentOpenFlags.MapAsync;
+        EnvironmentOpenFlags.NoThreadLocalStorage;
 
     /// <summary>
     /// Gets or sets whether to use LMDB's AppendData optimization for incoming message storage.
@@ -44,6 +46,20 @@ public class LmdbStorageOptions
     /// - Database should be empty or last key should be less than new keys
     /// </remarks>
     public bool UseAppendData { get; set; }
+
+    /// <summary>
+    /// Gets or sets whether to use LMDB's MDB_RESERVE (PutOptions.ReserveSpace) for V2 message writes,
+    /// serializing messages directly into LMDB's reserved dirty/mmap page with zero intermediate buffer copy.
+    /// Default is true (applied automatically for payloads &gt;= <see cref="ReserveSpaceThresholdBytes"/>).
+    /// </summary>
+    public bool UseReserveSpace { get; set; } = true;
+
+    /// <summary>
+    /// Minimum payload size in bytes before using MDB_RESERVE instead of the single-pass TLS buffer copy.
+    /// Below this threshold, single-pass UTF-8 encoding + L1 cache copy is faster than pre-calculating exact UTF-8 byte lengths.
+    /// Default is 4096 bytes. Set to 0 to always use MDB_RESERVE.
+    /// </summary>
+    public int ReserveSpaceThresholdBytes { get; set; } = 4096;
 
     /// <summary>
     /// Creates options with LightningDB's built-in GuidComparer optimized for 16-byte GUID keys.
@@ -61,7 +77,7 @@ public class LmdbStorageOptions
     /// </summary>
     public static LmdbStorageOptions HighPerformance() => new()
     {
-        EnvironmentFlags = EnvironmentOpenFlags.NoLock |
+        EnvironmentFlags = EnvironmentOpenFlags.NoThreadLocalStorage |
                           EnvironmentOpenFlags.MapAsync |
                           EnvironmentOpenFlags.NoSync |
                           EnvironmentOpenFlags.WriteMap
@@ -74,8 +90,7 @@ public class LmdbStorageOptions
     /// </summary>
     public static LmdbStorageOptions NoMetaSyncOnly() => new()
     {
-        EnvironmentFlags = EnvironmentOpenFlags.NoLock |
-                          EnvironmentOpenFlags.MapAsync |
+        EnvironmentFlags = EnvironmentOpenFlags.NoThreadLocalStorage |
                           EnvironmentOpenFlags.NoMetaSync
     };
 
@@ -87,7 +102,7 @@ public class LmdbStorageOptions
     /// </summary>
     public static LmdbStorageOptions NoSyncWithPeriodicFlush() => new()
     {
-        EnvironmentFlags = EnvironmentOpenFlags.NoLock |
+        EnvironmentFlags = EnvironmentOpenFlags.NoThreadLocalStorage |
                           EnvironmentOpenFlags.MapAsync |
                           EnvironmentOpenFlags.NoSync |
                           EnvironmentOpenFlags.WriteMap
@@ -100,7 +115,7 @@ public class LmdbStorageOptions
     /// </summary>
     public static LmdbStorageOptions MaxThroughput() => new()
     {
-        EnvironmentFlags = EnvironmentOpenFlags.NoLock |
+        EnvironmentFlags = EnvironmentOpenFlags.NoThreadLocalStorage |
                           EnvironmentOpenFlags.MapAsync |
                           EnvironmentOpenFlags.NoSync |
                           EnvironmentOpenFlags.WriteMap,
