@@ -1,6 +1,9 @@
 ﻿using System;
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
 using LightningDB;
 using LightningQueues.Net;
 using LightningQueues.Net.Security;
@@ -170,7 +173,21 @@ public class QueueConfiguration
     }
 
     /// <summary>
-    /// Configures the queue with sensible default settings (Protocol V2 + unified V2 binary format).
+    /// Configures both client and server TLS transport security using OS-default modern TLS (TLS 1.2/1.3).
+    /// </summary>
+    public QueueConfiguration SecureTransportWithTls(
+        X509Certificate2 serverCertificate,
+        RemoteCertificateValidationCallback? serverCertificateValidation = null,
+        SslProtocols enabledSslProtocols = SslProtocols.None)
+    {
+        ArgumentNullException.ThrowIfNull(serverCertificate);
+        return SecureTransportWith(
+            TlsStreamSecurity.CreateClient(serverCertificateValidation, enabledSslProtocols),
+            TlsStreamSecurity.CreateServer(serverCertificate, enabledSslProtocols: enabledSslProtocols));
+    }
+
+    /// <summary>
+    /// Configures the queue with sensible default settings (Protocol V2 + unified V2 binary format + strict-ACID LMDB if path is specified).
     /// </summary>
     public QueueConfiguration WithDefaults(string? path = null)
     {
@@ -180,7 +197,7 @@ public class QueueConfiguration
         TimeoutNetworkBatchAfter(TimeSpan.FromSeconds(5));
         AutomaticEndpoint();
         if (path != null)
-            this.StoreWithLmdb(path, new EnvironmentConfiguration { MaxDatabases = 5, MapSize = 1024 * 1024 * 100 });
+            this.StoreWithLmdb(path, new EnvironmentConfiguration { MaxDatabases = 16, MapSize = 1024L * 1024 * 256 });
         return this;
     }
 
@@ -254,6 +271,18 @@ public class QueueConfiguration
     {
         var queue = BuildQueue();
         queue.CreateQueue(queueName);
+        queue.Start();
+        return queue;
+    }
+
+    /// <summary>
+    /// Builds, creates all specified queues, and starts the queue instance.
+    /// </summary>
+    public Queue BuildAndStart(params ReadOnlySpan<string> queueNames)
+    {
+        var queue = BuildQueue();
+        foreach (var queueName in queueNames)
+            queue.CreateQueue(queueName);
         queue.Start();
         return queue;
     }

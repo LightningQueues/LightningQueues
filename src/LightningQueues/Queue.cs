@@ -69,6 +69,42 @@ public class Queue : IDisposable, IAsyncDisposable
     /// </summary>
     public IMessageStore Store { get; }
 
+    /// <summary>
+    /// Returns <c>true</c> if one or more outgoing messages are currently persisted and awaiting delivery (O(1) on LMDB).
+    /// </summary>
+    public bool HasPendingOutgoing => Store.HasPendingOutgoing();
+
+    /// <summary>
+    /// Returns the exact count of persisted outgoing messages awaiting delivery.
+    /// </summary>
+    public long GetPendingOutgoingCount() => Store.GetPendingOutgoingCount();
+
+    /// <summary>
+    /// Returns the exact count of persisted incoming messages in <paramref name="queueName"/>.
+    /// </summary>
+    public long GetPendingIncomingCount(string queueName) => Store.GetPendingIncomingCount(queueName);
+
+    /// <summary>
+    /// Asynchronously waits until all currently persisted outgoing messages have been transmitted and removed from storage.
+    /// Useful for graceful host shutdown before calling <see cref="DisposeAsync"/>.
+    /// </summary>
+    public async Task DrainOutgoingAsync(CancellationToken cancellationToken = default)
+    {
+        if (!Store.HasPendingOutgoing())
+            return;
+
+        using var linked = cancellationToken != CancellationToken.None
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _cancelOnDispose.Token)
+            : null;
+        var effectiveToken = linked?.Token ?? _cancelOnDispose.Token;
+
+        _sender.NotifyOutgoing();
+        while (Store.HasPendingOutgoing())
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(10), _timeProvider, effectiveToken).ConfigureAwait(false);
+        }
+    }
+
     internal void NotifyOutgoing() => _sender.NotifyOutgoing();
 
     internal void NotifyIncoming(string queueName, bool outOfOrder = false)
@@ -453,6 +489,30 @@ public class Queue : IDisposable, IAsyncDisposable
 
     /// <summary>
     /// Continuously processes batches of messages from <paramref name="queueName"/> with zero-copy
+    /// direct mmap views (<see cref="MessageBatchView"/>) until <paramref name="cancellationToken"/> is canceled.
+    /// </summary>
+    public Task ProcessBatchesAsync(
+        string queueName,
+        MessageBatchHandler handler,
+        int maxBatchSize = 4096,
+        int pollIntervalInMilliseconds = 200,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        return ProcessBatchesAsync(
+            queueName,
+            batch =>
+            {
+                handler(batch);
+                return true;
+            },
+            maxBatchSize,
+            pollIntervalInMilliseconds,
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// Continuously processes batches of messages from <paramref name="queueName"/> with zero-copy
     /// direct mmap views (<see cref="MessageBatchView"/>). Each batch callback runs synchronously
     /// on a single thread while the LMDB MVCC read snapshot is open; the read transaction is guaranteed
     /// closed before acknowledging or awaiting new messages so no LMDB transaction ever crosses thread
@@ -604,6 +664,31 @@ public class Queue : IDisposable, IAsyncDisposable
     }
 
     /// <summary>
+    /// Durably adds a message directly to a local queue asynchronously without blocking a ThreadPool
+    /// thread during real-disk <c>fsync</c>, coalescing concurrent writes on one LMDB writer thread.
+    /// </summary>
+    public ValueTask EnqueueAsync(Message message, CancellationToken cancellationToken = default)
+    {
+        if (cancellationToken.IsCancellationRequested)
+            return ValueTask.FromCanceled(cancellationToken);
+
+        if (_logger.IsEnabled(LogLevel.Debug))
+            _logger.QueueEnqueue(message.Id, message.QueueString);
+
+        if (Store is LmdbMessageStore lmdbStore)
+        {
+            var queueName = message.QueueString;
+            Action? notify = queueName is not null ? () => NotifyIncoming(queueName, outOfOrder: true) : null;
+            return lmdbStore.StoreIncomingAsync(message, notify, cancellationToken);
+        }
+
+        Store.StoreIncoming(message);
+        if (message.QueueString is { } fallbackQueue)
+            NotifyIncoming(fallbackQueue, outOfOrder: true);
+        return ValueTask.CompletedTask;
+    }
+
+    /// <summary>
     /// Schedules a message to be available for processing after a specified delay.
     /// </summary>
     public void ReceiveLater(Message message, TimeSpan timeSpan)
@@ -644,6 +729,7 @@ public class Queue : IDisposable, IAsyncDisposable
 
     /// <summary>
     /// Sends multiple messages to their respective destinations.
+    /// Propagates storage exceptions if persistence fails.
     /// </summary>
     public void Send(params ReadOnlySpan<Message> messages)
     {
@@ -656,11 +742,13 @@ public class Queue : IDisposable, IAsyncDisposable
         catch (Exception ex)
         {
             _logger.QueueOutgoingError(ex);
+            throw;
         }
     }
 
     /// <summary>
     /// Sends a single message to its destination.
+    /// Propagates storage exceptions if persistence fails.
     /// </summary>
     public void Send(Message message)
     {
@@ -673,8 +761,22 @@ public class Queue : IDisposable, IAsyncDisposable
         catch (Exception ex)
         {
             _logger.QueueSendError(message.Id, ex);
+            throw;
         }
     }
+
+    /// <summary>
+    /// Sends a payload to a pre-configured <see cref="MessageDestination"/> with zero payload copy.
+    /// </summary>
+    public void Send(MessageDestination destination, ReadOnlyMemory<byte> data)
+        => Send(destination.CreateMessage(data));
+
+    /// <summary>
+    /// Durably persists a payload addressed to a pre-configured <see cref="MessageDestination"/> asynchronously
+    /// without blocking a ThreadPool thread during real-disk <c>fsync</c>.
+    /// </summary>
+    public ValueTask SendAsync(MessageDestination destination, ReadOnlyMemory<byte> data, CancellationToken cancellationToken = default)
+        => SendAsync(destination.CreateMessage(data), cancellationToken);
 
     /// <summary>
     /// Durably persists a single outgoing message asynchronously without blocking a ThreadPool thread
@@ -703,6 +805,7 @@ public class Queue : IDisposable, IAsyncDisposable
         catch (Exception ex)
         {
             _logger.QueueSendError(message.Id, ex);
+            throw;
         }
         return ValueTask.CompletedTask;
     }
@@ -735,6 +838,7 @@ public class Queue : IDisposable, IAsyncDisposable
         catch (Exception ex)
         {
             _logger.QueueOutgoingError(ex);
+            throw;
         }
         return ValueTask.CompletedTask;
     }

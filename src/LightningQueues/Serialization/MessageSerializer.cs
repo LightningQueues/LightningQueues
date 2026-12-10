@@ -245,13 +245,23 @@ public class MessageSerializer : IMessageSerializer
             value3 = ReadStringAsMemory(ref reader);
         }
 
+        if (headerCount <= 4)
+            return FixedHeaders.CreateDirect(key0, value0, key1, value1, key2, value2, key3, value3);
+
+        var overflow = new KeyValuePair<string, string>[headerCount - 4];
         for (var i = 4; i < headerCount; i++)
         {
-            reader.SkipCompressedString();
-            reader.SkipCompressedString();
+            var k = ReadCommonStringAsMemory(ref reader).ToString();
+            var v = ReadStringAsMemory(ref reader).ToString();
+            overflow[i - 4] = new KeyValuePair<string, string>(k, v);
         }
 
-        return FixedHeaders.CreateDirect(key0, value0, key1, value1, key2, value2, key3, value3);
+        return FixedHeaders.FromInlineAndOverflow(
+            key0.IsEmpty ? null : key0.ToString(), value0.ToString(),
+            key1.IsEmpty ? null : key1.ToString(), value1.ToString(),
+            key2.IsEmpty ? null : key2.ToString(), value2.ToString(),
+            key3.IsEmpty ? null : key3.ToString(), value3.ToString(),
+            overflow);
     }
 
     private ReadOnlyMemory<char> ReadCommonStringAsMemory(ref SpanReader reader)
@@ -374,13 +384,23 @@ public class MessageSerializer : IMessageSerializer
             value3 = ReadStringAsMemory(ref reader);
         }
 
+        if (headerCount <= 4)
+            return FixedHeaders.CreateDirect(key0, value0, key1, value1, key2, value2, key3, value3);
+
+        var overflow = new KeyValuePair<string, string>[headerCount - 4];
         for (var i = 4; i < headerCount; i++)
         {
-            ReadStringAsMemory(ref reader);
-            ReadStringAsMemory(ref reader);
+            var k = ReadCommonStringAsMemory(ref reader).ToString();
+            var v = ReadStringAsMemory(ref reader).ToString();
+            overflow[i - 4] = new KeyValuePair<string, string>(k, v);
         }
 
-        return FixedHeaders.CreateDirect(key0, value0, key1, value1, key2, value2, key3, value3);
+        return FixedHeaders.FromInlineAndOverflow(
+            key0.IsEmpty ? null : key0.ToString(), value0.ToString(),
+            key1.IsEmpty ? null : key1.ToString(), value1.ToString(),
+            key2.IsEmpty ? null : key2.ToString(), value2.ToString(),
+            key3.IsEmpty ? null : key3.ToString(), value3.ToString(),
+            overflow);
     }
 
     private static Guid ReadGuid(ref SequenceReader<byte> reader)

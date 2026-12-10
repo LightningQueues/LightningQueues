@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="src/LightningQueues.Benchmarks/LightningQueues.Benchmarks.csproj" />
+  <Project Path="src/LightningQueues.Tests/LightningQueues.Tests.csproj" />
+  <Project Path="src/LightningQueues/LightningQueues.csproj" />
+</Solution>

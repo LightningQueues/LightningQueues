@@ -86,6 +86,8 @@ public readonly struct Message
     /// </remarks>
     public readonly int? MaxAttempts;
 
+    private readonly ushort _sentAttempts;
+
     /// <summary>
     /// Initializes a new instance of the <see cref="Message"/> struct.
     /// </summary>
@@ -99,7 +101,7 @@ public readonly struct Message
         DateTime? deliverBy = null,
         int? maxAttempts = null,
         FixedHeaders headers = default,
-        ReadOnlySequence<byte> bytes = default)
+        int sentAttempts = 0)
     {
         Id = id;
         Data = data;
@@ -110,10 +112,11 @@ public readonly struct Message
         DeliverBy = deliverBy;
         MaxAttempts = maxAttempts;
         Headers = headers;
+        _sentAttempts = (ushort)Math.Clamp(sentAttempts > 0 ? sentAttempts : headers.GetSentAttempts(), 0, ushort.MaxValue);
     }
 
     /// <summary>
-    /// Creates a new message with string parameters for convenience.
+    /// Creates a new message with string parameters and a byte array payload.
     /// </summary>
     public static Message Create(
         byte[]? data = null,
@@ -137,14 +140,39 @@ public readonly struct Message
     }
 
     /// <summary>
+    /// Creates a new message with a zero-copy <see cref="ReadOnlyMemory{T}"/> payload
+    /// (avoiding <see cref="byte"/>[] copies when using pooled buffers or slices).
+    /// </summary>
+    public static Message Create(
+        ReadOnlyMemory<byte> data,
+        string queue,
+        string? destinationUri = null,
+        string? subQueue = null,
+        DateTime? deliverBy = null,
+        int? maxAttempts = null,
+        IDictionary<string, string>? headers = null)
+    {
+        return new Message(
+            id: MessageId.GenerateRandom(),
+            data: data,
+            queue: queue.AsMemory(),
+            subQueue: subQueue?.AsMemory() ?? default,
+            destinationUri: destinationUri?.AsMemory() ?? default,
+            deliverBy: deliverBy,
+            maxAttempts: maxAttempts,
+            headers: headers != null ? FixedHeaders.FromDictionary(headers) : default
+        );
+    }
+
+    /// <summary>
     /// Gets the URI destination for this message
     /// </summary>
     public Uri? Destination => DestinationUri.IsEmpty ? null : new Uri(DestinationUri.ToString());
 
     /// <summary>
-    /// Gets the number of times this message has been sent
+    /// Gets the number of times this message has been sent (O(1) without scanning headers).
     /// </summary>
-    public int SentAttempts => Headers.GetSentAttempts();
+    public int SentAttempts => _sentAttempts;
 
     /// <summary>
     /// Creates a new Message with updated sent attempts
@@ -153,7 +181,7 @@ public readonly struct Message
     {
         return new Message(
             Id, Data, Queue, SentAt, SubQueue, DestinationUri,
-            DeliverBy, MaxAttempts, Headers.WithSentAttempts(attempts));
+            DeliverBy, MaxAttempts, Headers.WithSentAttempts(attempts), attempts);
     }
 
     /// <summary>
@@ -163,8 +191,25 @@ public readonly struct Message
     {
         return new Message(
             Id, Data, Queue, SentAt, SubQueue, DestinationUri,
-            DeliverBy, MaxAttempts, headers);
+            DeliverBy, MaxAttempts, headers, _sentAttempts);
     }
+
+    /// <summary>
+    /// Creates a new Message with the specified header added or updated.
+    /// </summary>
+    public Message WithHeader(string key, string value)
+    {
+        var updatedHeaders = Headers.With(key, value);
+        return new Message(
+            Id, Data, Queue, SentAt, SubQueue, DestinationUri,
+            DeliverBy, MaxAttempts, updatedHeaders, updatedHeaders.GetSentAttempts() is > 0 and var parsed ? parsed : _sentAttempts);
+    }
+
+    /// <summary>
+    /// Looks up a header value by key without allocating a dictionary.
+    /// </summary>
+    public bool TryGetHeader(string key, out string? value)
+        => Headers.TryGetValue(key, out value);
 
     /// <summary>
     /// Creates a new Message with an updated queue name
@@ -173,17 +218,7 @@ public readonly struct Message
     {
         return new Message(
             Id, Data, queue, SentAt, SubQueue, DestinationUri,
-            DeliverBy, MaxAttempts, Headers);
-    }
-
-    /// <summary>
-    /// Creates a new Message with updated bytes
-    /// </summary>
-    public Message WithBytes(ReadOnlySequence<byte> bytes)
-    {
-        return new Message(
-            Id, Data, Queue, SentAt, SubQueue, DestinationUri,
-            DeliverBy, MaxAttempts, Headers, bytes);
+            DeliverBy, MaxAttempts, Headers, _sentAttempts);
     }
 
     /// <summary>
@@ -234,10 +269,11 @@ public readonly struct FixedHeaders
     }
 
     private readonly HeaderBuffer _headers;
+    private readonly KeyValuePair<string, string>[]? _overflow;
     private readonly byte _count;
 
     // 16 bytes per entry (string? + string?) instead of 32 bytes (ReadOnlyMemory<char> x 2),
-    // shrinking FixedHeaders from 136 bytes to 72 bytes on every Message struct.
+    // shrinking inline header storage to 64 bytes with optional overflow array for > 4 headers.
     private readonly struct HeaderEntry(string? key, string? value)
     {
         public readonly string? Key = key;
@@ -246,10 +282,11 @@ public readonly struct FixedHeaders
         public bool IsEmpty => string.IsNullOrEmpty(Key);
     }
 
-    private FixedHeaders(HeaderBuffer headers, byte count)
+    private FixedHeaders(HeaderBuffer headers, byte count, KeyValuePair<string, string>[]? overflow = null)
     {
         _headers = headers;
         _count = count;
+        _overflow = overflow;
     }
 
     public static FixedHeaders FromDictionary(IDictionary<string, string> headers)
@@ -258,15 +295,43 @@ public readonly struct FixedHeaders
             return default;
 
         HeaderBuffer buffer = default;
+        KeyValuePair<string, string>[]? overflow = headers.Count > MaxHeaders
+            ? new KeyValuePair<string, string>[headers.Count - MaxHeaders]
+            : null;
         var index = 0;
+        var overflowIndex = 0;
         foreach (var kvp in headers)
         {
-            if (index >= MaxHeaders) break;
-            buffer[index] = new HeaderEntry(kvp.Key, kvp.Value);
-            index++;
+            if (index < MaxHeaders)
+            {
+                buffer[index++] = new HeaderEntry(kvp.Key, kvp.Value);
+            }
+            else if (overflow is not null)
+            {
+                overflow[overflowIndex++] = new KeyValuePair<string, string>(kvp.Key, kvp.Value);
+            }
         }
 
-        return new FixedHeaders(buffer, (byte)index);
+        if (overflow is not null && overflowIndex < overflow.Length)
+            Array.Resize(ref overflow, overflowIndex);
+
+        return new FixedHeaders(buffer, (byte)index, overflow);
+    }
+
+    internal static FixedHeaders FromInlineAndOverflow(
+        string? key0, string? value0,
+        string? key1, string? value1,
+        string? key2, string? value2,
+        string? key3, string? value3,
+        KeyValuePair<string, string>[]? overflow)
+    {
+        HeaderBuffer buffer = default;
+        var count = 0;
+        if (!string.IsNullOrEmpty(key0)) buffer[count++] = new HeaderEntry(key0, value0);
+        if (!string.IsNullOrEmpty(key1)) buffer[count++] = new HeaderEntry(key1, value1);
+        if (!string.IsNullOrEmpty(key2)) buffer[count++] = new HeaderEntry(key2, value2);
+        if (!string.IsNullOrEmpty(key3)) buffer[count++] = new HeaderEntry(key3, value3);
+        return new FixedHeaders(buffer, (byte)count, overflow);
     }
 
     public void CopyTo(IDictionary<string, string> target)
@@ -279,18 +344,101 @@ public readonly struct FixedHeaders
             if (!entry.IsEmpty)
                 target[entry.Key!] = entry.Value ?? string.Empty;
         }
+
+        if (_overflow is not null)
+        {
+            for (var i = 0; i < _overflow.Length; i++)
+            {
+                var entry = _overflow[i];
+                if (!string.IsNullOrEmpty(entry.Key))
+                    target[entry.Key] = entry.Value ?? string.Empty;
+            }
+        }
     }
 
-    public int GetSentAttempts()
+    /// <summary>
+    /// Looks up a header value by key without allocating a dictionary.
+    /// </summary>
+    public bool TryGetValue(string key, out string? value)
     {
         for (var i = 0; i < _count; i++)
         {
             var entry = _headers[i];
-            if (string.Equals(entry.Key, SentAttemptsKey, StringComparison.Ordinal))
-                return int.TryParse(entry.Value, out var val) ? val : 0;
+            if (string.Equals(entry.Key, key, StringComparison.Ordinal))
+            {
+                value = entry.Value;
+                return true;
+            }
         }
 
-        return 0;
+        if (_overflow is not null)
+        {
+            for (var i = 0; i < _overflow.Length; i++)
+            {
+                if (string.Equals(_overflow[i].Key, key, StringComparison.Ordinal))
+                {
+                    value = _overflow[i].Value;
+                    return true;
+                }
+            }
+        }
+
+        value = null;
+        return false;
+    }
+
+    /// <summary>
+    /// Returns a new <see cref="FixedHeaders"/> with the specified key added or updated,
+    /// overflowing seamlessly beyond 4 headers without dropping entries.
+    /// </summary>
+    public FixedHeaders With(string key, string value)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(key);
+
+        for (var i = 0; i < _count; i++)
+        {
+            if (!_headers[i].IsEmpty && string.Equals(_headers[i].Key, key, StringComparison.Ordinal))
+            {
+                var copy = _headers;
+                copy[i] = new HeaderEntry(key, value);
+                return new FixedHeaders(copy, _count, _overflow);
+            }
+        }
+
+        if (_overflow is not null)
+        {
+            for (var i = 0; i < _overflow.Length; i++)
+            {
+                if (string.Equals(_overflow[i].Key, key, StringComparison.Ordinal))
+                {
+                    var newOverflow = new KeyValuePair<string, string>[_overflow.Length];
+                    Array.Copy(_overflow, newOverflow, _overflow.Length);
+                    newOverflow[i] = new KeyValuePair<string, string>(key, value);
+                    return new FixedHeaders(_headers, _count, newOverflow);
+                }
+            }
+        }
+
+        if (_count < MaxHeaders)
+        {
+            var copy = _headers;
+            copy[_count] = new HeaderEntry(key, value);
+            return new FixedHeaders(copy, (byte)(_count + 1), _overflow);
+        }
+
+        var oldLen = _overflow?.Length ?? 0;
+        var grown = new KeyValuePair<string, string>[oldLen + 1];
+        if (_overflow is not null)
+            Array.Copy(_overflow, grown, oldLen);
+        grown[oldLen] = new KeyValuePair<string, string>(key, value);
+        return new FixedHeaders(_headers, _count, grown);
+    }
+
+    public int GetSentAttempts()
+    {
+        return TryGetValue(SentAttemptsKey, out var value) && int.TryParse(value, out var parsed)
+            ? parsed
+            : 0;
     }
 
     public FixedHeaders WithSentAttempts(int attempts)
@@ -299,29 +447,10 @@ public readonly struct FixedHeaders
             ? CachedSentAttempts[attempts]
             : attempts.ToString();
 
-        var updatedEntry = new HeaderEntry(SentAttemptsKey, attemptsStr);
-
-        for (var i = 0; i < _count; i++)
-        {
-            if (!_headers[i].IsEmpty && string.Equals(_headers[i].Key, SentAttemptsKey, StringComparison.Ordinal))
-            {
-                var copy = _headers;
-                copy[i] = updatedEntry;
-                return new FixedHeaders(copy, _count);
-            }
-        }
-
-        if (_count < MaxHeaders)
-        {
-            var copy = _headers;
-            copy[_count] = updatedEntry;
-            return new FixedHeaders(copy, (byte)(_count + 1));
-        }
-
-        return this;
+        return With(SentAttemptsKey, attemptsStr);
     }
 
-    public int Count => _count;
+    public int Count => _count + (_overflow?.Length ?? 0);
 
     /// <summary>
     /// Gets the header at the specified index for efficient iteration
@@ -333,6 +462,15 @@ public readonly struct FixedHeaders
             var entry = _headers[index];
             if (!entry.IsEmpty)
                 return (entry.Key.AsMemory(), entry.Value.AsMemory());
+        }
+        else if (_overflow is not null)
+        {
+            var overflowIdx = index - _count;
+            if ((uint)overflowIdx < (uint)_overflow.Length)
+            {
+                var entry = _overflow[overflowIdx];
+                return (entry.Key.AsMemory(), entry.Value.AsMemory());
+            }
         }
 
         return (default, default);

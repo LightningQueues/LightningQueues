@@ -878,6 +878,9 @@ public sealed class V2MessageSerializer : IMessageSerializer
             string? k1 = null, v1 = null;
             string? k2 = null, v2 = null;
             string? k3 = null, v3 = null;
+            KeyValuePair<string, string>[]? overflow = headerCount > 4
+                ? new KeyValuePair<string, string>[headerCount - 4]
+                : null;
 
             for (var i = 0; i < headerCount; i++)
             {
@@ -892,13 +895,13 @@ public sealed class V2MessageSerializer : IMessageSerializer
                 if (pos + kl + vl > totalLen)
                     throw new ProtocolViolationException("V2 message truncated in header data");
 
+                var keyStr = kl > 0 ? InternUtf8String(buffer.Slice(pos, kl)) : string.Empty;
+                pos += kl;
+                var valStr = vl > 0 ? Encoding.UTF8.GetString(buffer.Slice(pos, vl)) : string.Empty;
+                pos += vl;
+
                 if (i < 4)
                 {
-                    var keyStr = kl > 0 ? InternUtf8String(buffer.Slice(pos, kl)) : string.Empty;
-                    pos += kl;
-                    var valStr = vl > 0 ? Encoding.UTF8.GetString(buffer.Slice(pos, vl)) : string.Empty;
-                    pos += vl;
-
                     switch (i)
                     {
                         case 0: k0 = keyStr; v0 = valStr; break;
@@ -909,11 +912,13 @@ public sealed class V2MessageSerializer : IMessageSerializer
                 }
                 else
                 {
-                    pos += kl + vl;
+                    overflow![i - 4] = new KeyValuePair<string, string>(keyStr, valStr);
                 }
             }
 
-            headers = FixedHeaders.CreateDirect(k0, v0, k1, v1, k2, v2, k3, v3);
+            headers = overflow is null
+                ? FixedHeaders.CreateDirect(k0, v0, k1, v1, k2, v2, k3, v3)
+                : FixedHeaders.FromInlineAndOverflow(k0, v0, k1, v1, k2, v2, k3, v3, overflow);
         }
 
         if (sentAttempts > 0)

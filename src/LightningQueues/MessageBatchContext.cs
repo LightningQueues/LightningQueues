@@ -1,4 +1,6 @@
 using System;
+using System.Threading;
+using System.Threading.Tasks;
 using LightningQueues.Storage.LMDB;
 
 namespace LightningQueues;
@@ -112,5 +114,39 @@ public sealed class MessageBatchContext
         tx.Commit();
         if (allIndividual)
             _committedAll = true;
+    }
+
+    /// <summary>
+    /// Marks every message in this batch as successfully received and durably commits the removal
+    /// asynchronously without blocking a ThreadPool thread during real-disk <c>fsync</c>.
+    /// </summary>
+    public ValueTask SuccessfullyReceivedAllAsync(CancellationToken cancellationToken = default)
+    {
+        SuccessfullyReceivedAll();
+        return CommitChangesAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// Durably commits all pending changes for this batch asynchronously without blocking a ThreadPool
+    /// thread during real-disk <c>fsync</c>, coalescing with concurrent LMDB writes on one writer thread.
+    /// </summary>
+    public ValueTask CommitChangesAsync(CancellationToken cancellationToken = default)
+    {
+        if (cancellationToken.IsCancellationRequested)
+            return ValueTask.FromCanceled(cancellationToken);
+
+        if (_ackAll && _storageKeys is not null && _storageKeyCount > 0 && _queue.Store is LmdbMessageStore lmdbStore)
+        {
+            _committedAll = true;
+            return lmdbStore.DeleteIncomingByStorageKeysAsync(
+                _queueName,
+                _storageKeys.AsSpan(0, _storageKeyCount * 16),
+                _storageKeyCount,
+                _readWriteGeneration,
+                cancellationToken);
+        }
+
+        CommitChanges();
+        return ValueTask.CompletedTask;
     }
 }

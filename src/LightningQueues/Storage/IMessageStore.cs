@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Linq;
 using LightningQueues.Serialization;
 using LightningQueues.Storage.LMDB;
 
@@ -482,4 +483,26 @@ public interface IMessageStore : IDisposable
     /// all messages and queue definitions from the store.
     /// </remarks>
     void ClearAllStorage();
+
+    /// <summary>
+    /// Returns <c>true</c> if one or more outgoing messages are currently persisted and awaiting delivery.
+    /// Implementations may optimize this to O(1) without deserializing messages.
+    /// </summary>
+    bool HasPendingOutgoing() => PersistedOutgoing().Any();
+
+    /// <summary>
+    /// Returns <c>true</c> if one or more incoming messages are currently persisted in <paramref name="queueName"/>.
+    /// Implementations may optimize this to O(1) without deserializing messages.
+    /// </summary>
+    bool HasPendingIncoming(string queueName) => PersistedIncoming(queueName).Any();
+
+    /// <summary>
+    /// Returns the exact count of persisted outgoing messages awaiting delivery.
+    /// </summary>
+    long GetPendingOutgoingCount() => PersistedOutgoing().LongCount();
+
+    /// <summary>
+    /// Returns the exact count of persisted incoming messages in <paramref name="queueName"/>.
+    /// </summary>
+    long GetPendingIncomingCount(string queueName) => PersistedIncoming(queueName).LongCount();
 }

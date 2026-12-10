@@ -8,10 +8,47 @@ using LightningDB.Comparers;
 namespace LightningQueues.Storage.LMDB;
 
 /// <summary>
+/// High-level durability vs. throughput preset for LMDB storage.
+/// </summary>
+public enum DurabilityMode
+{
+    /// <summary>
+    /// Full ACID durability (default): synchronous <c>fsync</c> on every commit, zero message loss on crash or power loss.
+    /// </summary>
+    StrictAcid = 0,
+
+    /// <summary>
+    /// Skips metadata page sync (<c>MDB_NOMETASYNC</c>): preserves database integrity; at most the last committed transaction may be lost on OS crash.
+    /// </summary>
+    NoMetaSync = 1,
+
+    /// <summary>
+    /// Skips <c>fsync</c> on commit (<c>MDB_NOSYNC | MDB_WRITEMAP | MDB_MAPASYNC | MDB_NOMEMINIT</c>): survives process restarts, may lose buffered commits on OS crash.
+    /// </summary>
+    NoSync = 2,
+
+    /// <summary>
+    /// Maximum write throughput (<see cref="NoSync"/> + <c>MDB_APPEND</c>): best for ascending COMB keys when OS-crash durability is not required.
+    /// </summary>
+    MaxThroughput = 3
+}
+
+/// <summary>
 /// Configuration options for LMDB storage including custom comparer support.
 /// </summary>
 public class LmdbStorageOptions
 {
+    /// <summary>
+    /// Creates <see cref="LmdbStorageOptions"/> matching the requested <see cref="DurabilityMode"/>.
+    /// </summary>
+    public static LmdbStorageOptions FromDurability(DurabilityMode mode) => mode switch
+    {
+        DurabilityMode.StrictAcid => new LmdbStorageOptions(),
+        DurabilityMode.NoMetaSync => NoMetaSyncOnly(),
+        DurabilityMode.NoSync => HighPerformance(),
+        DurabilityMode.MaxThroughput => MaxThroughput(),
+        _ => throw new ArgumentOutOfRangeException(nameof(mode), mode, "Unknown DurabilityMode.")
+    };
     /// <summary>
     /// Gets or sets the custom key comparer for database operations.
     /// If null, the default LMDB comparison (lexicographic byte order) is used.

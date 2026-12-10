@@ -201,10 +201,12 @@ public class LmdbMessageStore : IMessageStore
     {
         StoreOutgoingSingle,
         StoreOutgoingBatch,
+        StoreIncomingSingle,
         SuccessfullySentFlatIds,
         SuccessfullySentFlatIdBatches,
         StoreRawIncomingV2Frames,
         DeleteIncomingByStorageKeys,
+        DeleteIncomingByStorageKeysArray,
         SuccessfullyReceivedSingle
     }
 
@@ -220,6 +222,7 @@ public class LmdbMessageStore : IMessageStore
         public Guid MessageId;
         public Message Message;
         public Message[]? MessagesArray;
+        public byte[]? KeysArray;
     }
 
     private sealed class GroupCommitBatch
@@ -315,12 +318,15 @@ public class LmdbMessageStore : IMessageStore
         PendingWriteOp op,
         Action? onCommitted = null,
         Message[]? rentedToReturn = null,
+        byte[]? rentedBytesToReturn = null,
         CancellationToken cancellationToken = default)
     {
         if (cancellationToken.IsCancellationRequested)
         {
             if (rentedToReturn is not null)
                 System.Buffers.ArrayPool<Message>.Shared.Return(rentedToReturn, clearArray: true);
+            if (rentedBytesToReturn is not null)
+                System.Buffers.ArrayPool<byte>.Shared.Return(rentedBytesToReturn);
             return ValueTask.FromCanceled(cancellationToken);
         }
 
@@ -337,6 +343,8 @@ public class LmdbMessageStore : IMessageStore
             {
                 if (rentedToReturn is not null)
                     System.Buffers.ArrayPool<Message>.Shared.Return(rentedToReturn, clearArray: true);
+                if (rentedBytesToReturn is not null)
+                    System.Buffers.ArrayPool<byte>.Shared.Return(rentedBytesToReturn);
                 throw new ObjectDisposedException(nameof(LmdbMessageStore));
             }
 
@@ -344,7 +352,12 @@ public class LmdbMessageStore : IMessageStore
             Volatile.Write(ref _pendingWriteCount, _pendingWriteOps.Count);
             batchHandle = _currentWriteBatch;
             if (onCommitted is not null)
-                batchHandle.OnCommitted ??= onCommitted;
+            {
+                if (batchHandle.OnCommitted is null)
+                    batchHandle.OnCommitted = onCommitted;
+                else if (!ReferenceEquals(batchHandle.OnCommitted, onCommitted))
+                    batchHandle.OnCommitted += onCommitted;
+            }
             asyncTask = batchHandle.GetOrCreateAsyncTask();
 
             if (!_writeBatchScheduled)
@@ -368,13 +381,13 @@ public class LmdbMessageStore : IMessageStore
 
         // Fast zero-allocation path: return the batch's shared Task directly as a ValueTask
         // (ZERO async state machine box per caller, ZERO per-caller Interlocked decrements!).
-        if (rentedToReturn is null)
+        if (rentedToReturn is null && rentedBytesToReturn is null)
             return new ValueTask(asyncTask);
 
-        return AwaitAndReturnRentedAsync(asyncTask, rentedToReturn);
+        return AwaitAndReturnRentedAsync(asyncTask, rentedToReturn, rentedBytesToReturn);
     }
 
-    private static async ValueTask AwaitAndReturnRentedAsync(Task asyncTask, Message[] rentedToReturn)
+    private static async ValueTask AwaitAndReturnRentedAsync(Task asyncTask, Message[]? rentedToReturn, byte[]? rentedBytesToReturn)
     {
         try
         {
@@ -382,7 +395,10 @@ public class LmdbMessageStore : IMessageStore
         }
         finally
         {
-            System.Buffers.ArrayPool<Message>.Shared.Return(rentedToReturn, clearArray: true);
+            if (rentedToReturn is not null)
+                System.Buffers.ArrayPool<Message>.Shared.Return(rentedToReturn, clearArray: true);
+            if (rentedBytesToReturn is not null)
+                System.Buffers.ArrayPool<byte>.Shared.Return(rentedBytesToReturn);
         }
     }
 
@@ -614,7 +630,8 @@ public class LmdbMessageStore : IMessageStore
         }
 
         var allowTruncate = count == 1;
-        var canTruncateIncoming = allowTruncate && touchedIncoming && ops[0].Kind == PendingWriteKind.DeleteIncomingByStorageKeys
+        var canTruncateIncoming = allowTruncate && touchedIncoming
+            && ops[0].Kind is PendingWriteKind.DeleteIncomingByStorageKeys or PendingWriteKind.DeleteIncomingByStorageKeysArray
             && ops[0].ExpectedGen >= 0 && ops[0].Count >= 32 && Volatile.Read(ref _writeGeneration) == ops[0].ExpectedGen;
         var canTruncateOutgoing = allowTruncate && touchedOutgoing && ops[0].ExpectedGen >= 0
             && Volatile.Read(ref _outgoingWriteGeneration) == ops[0].ExpectedGen;
@@ -766,6 +783,22 @@ public class LmdbMessageStore : IMessageStore
                 }
                 break;
             }
+            case PendingWriteKind.StoreIncomingSingle:
+            {
+                var cursor = IntPtr.Zero;
+                try
+                {
+                    ThrowIfError(Lmdb.mdb_cursor_open(txn, op.Dbi, out cursor));
+                    V2MessageSerializer.EncodeMruCache mru = default;
+                    StoreOutgoingNativeCursor(cursor, in op.Message, ref mru);
+                }
+                finally
+                {
+                    if (cursor != IntPtr.Zero)
+                        Lmdb.mdb_cursor_close(cursor);
+                }
+                break;
+            }
             case PendingWriteKind.SuccessfullySentFlatIds:
                 ExecuteSuccessfullySentByFlatIdsInTxn(
                     txn,
@@ -789,6 +822,14 @@ public class LmdbMessageStore : IMessageStore
                     txn,
                     op.Dbi,
                     new ReadOnlySpan<byte>((void*)op.Ptr, op.Count * 16),
+                    op.Count,
+                    canTruncateIncoming);
+                break;
+            case PendingWriteKind.DeleteIncomingByStorageKeysArray:
+                ExecuteDeleteIncomingByStorageKeysInTxn(
+                    txn,
+                    op.Dbi,
+                    op.KeysArray.AsSpan(0, op.Count * 16),
                     op.Count,
                     canTruncateIncoming);
                 break;
@@ -3833,6 +3874,231 @@ public class LmdbMessageStore : IMessageStore
         finally
         {
             ExitWrite();
+        }
+    }
+
+    internal ValueTask DeleteIncomingByStorageKeysAsync(
+        string queueName,
+        ReadOnlySpan<byte> flatStorageKeys,
+        int keyCount,
+        long expectedWriteGeneration,
+        CancellationToken cancellationToken = default)
+    {
+        CheckDisposed();
+        if (cancellationToken.IsCancellationRequested)
+            return ValueTask.FromCanceled(cancellationToken);
+        if (keyCount <= 0)
+            return ValueTask.CompletedTask;
+
+        if (_isNoSync && !Volatile.Read(ref _writeBatchScheduled))
+        {
+            DeleteIncomingByStorageKeysFast(queueName, flatStorageKeys, keyCount, expectedWriteGeneration);
+            return ValueTask.CompletedTask;
+        }
+
+        var dbi = GetDatabaseHandle(GetCachedDatabase(queueName));
+        var byteCount = keyCount * 16;
+        var rented = System.Buffers.ArrayPool<byte>.Shared.Rent(byteCount);
+        flatStorageKeys.Slice(0, byteCount).CopyTo(rented);
+
+        return EnqueueAsyncCoalescedWrite(
+            new PendingWriteOp
+            {
+                Kind = PendingWriteKind.DeleteIncomingByStorageKeysArray,
+                Dbi = dbi,
+                KeysArray = rented,
+                Count = keyCount,
+                ExpectedGen = expectedWriteGeneration
+            },
+            rentedBytesToReturn: rented,
+            cancellationToken: cancellationToken);
+    }
+
+    public ValueTask StoreIncomingAsync(Message message, CancellationToken cancellationToken = default)
+        => StoreIncomingAsync(message, onCommitted: null, cancellationToken);
+
+    internal ValueTask StoreIncomingAsync(Message message, Action? onCommitted, CancellationToken cancellationToken = default)
+    {
+        CheckDisposed();
+        if (cancellationToken.IsCancellationRequested)
+            return ValueTask.FromCanceled(cancellationToken);
+
+        var queueName = message.QueueString
+            ?? throw new ArgumentException("Message must specify a queue name.", nameof(message));
+        var dbi = GetDatabaseHandle(GetCachedDatabase(queueName));
+
+        if (_isNoSync && !Volatile.Read(ref _writeBatchScheduled) && TryEnterWrite())
+        {
+            try
+            {
+                BumpWriteGeneration();
+                ThrowIfError(Lmdb.mdb_txn_begin(_envHandle, IntPtr.Zero, TransactionBeginFlags.None, out var txn));
+                var txnFinalized = false;
+                var cursor = IntPtr.Zero;
+                try
+                {
+                    ThrowIfError(Lmdb.mdb_cursor_open(txn, dbi, out cursor));
+                    V2MessageSerializer.EncodeMruCache mru = default;
+                    StoreOutgoingNativeCursor(cursor, in message, ref mru);
+                    Lmdb.mdb_cursor_close(cursor);
+                    cursor = IntPtr.Zero;
+                    txnFinalized = true;
+                    ThrowIfError(Lmdb.mdb_txn_commit(txn));
+                }
+                finally
+                {
+                    if (cursor != IntPtr.Zero)
+                        Lmdb.mdb_cursor_close(cursor);
+                    if (!txnFinalized)
+                        Lmdb.mdb_txn_abort(txn);
+                }
+            }
+            finally
+            {
+                ExitWrite();
+            }
+            onCommitted?.Invoke();
+            return ValueTask.CompletedTask;
+        }
+
+        return EnqueueAsyncCoalescedWrite(
+            new PendingWriteOp
+            {
+                Kind = PendingWriteKind.StoreIncomingSingle,
+                Dbi = dbi,
+                Message = message
+            },
+            onCommitted: onCommitted,
+            cancellationToken: cancellationToken);
+    }
+
+    /// <summary>
+    /// O(1) check for whether any outgoing messages are persisted, using LMDB <c>mdb_stat</c> with zero deserialization.
+    /// </summary>
+    public bool HasPendingOutgoing()
+    {
+        CheckDisposed();
+        return HasEntriesByDbi(_outgoingDbi);
+    }
+
+    /// <summary>
+    /// O(1) check for whether any incoming messages are persisted in <paramref name="queueName"/>, using LMDB <c>mdb_stat</c>.
+    /// </summary>
+    public bool HasPendingIncoming(string queueName)
+    {
+        CheckDisposed();
+        var dbi = GetDatabaseHandle(GetCachedDatabase(queueName));
+        return HasEntriesByDbi(dbi);
+    }
+
+    /// <summary>
+    /// Returns the exact count of persisted outgoing messages without deserializing payloads.
+    /// </summary>
+    public long GetPendingOutgoingCount()
+    {
+        CheckDisposed();
+        return CountMessagesByDbi(_outgoingDbi);
+    }
+
+    /// <summary>
+    /// Returns the exact count of persisted incoming messages in <paramref name="queueName"/> without deserializing payloads.
+    /// </summary>
+    public long GetPendingIncomingCount(string queueName)
+    {
+        CheckDisposed();
+        var dbi = GetDatabaseHandle(GetCachedDatabase(queueName));
+        return CountMessagesByDbi(dbi);
+    }
+
+    private bool HasEntriesByDbi(uint dbi)
+    {
+        var readEntered = false;
+        PooledReadSession? session = null;
+        try
+        {
+            if (_useManagedReadLock)
+            {
+                _rwLock!.EnterReadLock();
+                readEntered = true;
+            }
+            else
+            {
+                Interlocked.Increment(ref _activeReaders);
+                readEntered = true;
+                CheckDisposed();
+            }
+
+            session = RentReadSession();
+            return Lmdb.mdb_stat(session.TxnHandle, dbi, out var stat) == MDBResultCode.Success
+                && stat.ms_entries > 0;
+        }
+        finally
+        {
+            if (session is not null)
+                ReturnReadSession(session);
+            if (readEntered)
+            {
+                if (_useManagedReadLock) _rwLock!.ExitReadLock();
+                else Interlocked.Decrement(ref _activeReaders);
+            }
+        }
+    }
+
+    private long CountMessagesByDbi(uint dbi)
+    {
+        var readEntered = false;
+        PooledReadSession? session = null;
+        try
+        {
+            if (_useManagedReadLock)
+            {
+                _rwLock!.EnterReadLock();
+                readEntered = true;
+            }
+            else
+            {
+                Interlocked.Increment(ref _activeReaders);
+                readEntered = true;
+                CheckDisposed();
+            }
+
+            session = RentReadSession();
+            if (Lmdb.mdb_stat(session.TxnHandle, dbi, out var stat) != MDBResultCode.Success || stat.ms_entries == 0)
+                return 0;
+
+            if (!_hasBatchRecords)
+                return (long)stat.ms_entries;
+
+            var cursor = session.GetOrRenewCursor(dbi);
+            MDBValue key = default;
+            MDBValue value = default;
+            var rc = Lmdb.mdb_cursor_get(cursor, ref key, ref value, CursorOperation.First);
+            long total = 0;
+            while (rc == MDBResultCode.Success)
+            {
+                var span = value.AsSpan();
+                if (MessageFormatV2.IsBatchRecord(span))
+                {
+                    MessageFormatV2.ReadBatchRecordHeader(span, out var chunkCount, out _);
+                    total += chunkCount;
+                }
+                else
+                {
+                    total++;
+                }
+                rc = Lmdb.mdb_cursor_get(cursor, ref key, ref value, CursorOperation.Next);
+            }
+            return total;
+        }
+        finally
+        {
+            if (session is not null)
+                ReturnReadSession(session);
+            if (readEntered)
+            {
+                if (_useManagedReadLock) _rwLock!.ExitReadLock();
+                else Interlocked.Decrement(ref _activeReaders);
+            }
         }
     }
 

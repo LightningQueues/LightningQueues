@@ -128,6 +128,146 @@ public readonly ref struct MessageView
     }
 
     /// <summary>
+    /// Gets the optional delivery deadline directly from the V2 fixed header without allocation.
+    /// </summary>
+    public DateTime? DeliverBy
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get
+        {
+            if (!_isRawV2)
+                return _fallbackMessage.DeliverBy;
+
+            var flags = BitConverter.IsLittleEndian
+                ? Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref MemoryMarshal.GetReference(_rawV2), MessageFormatV2.OffsetFlags))
+                : BinaryPrimitives.ReadUInt16LittleEndian(_rawV2.Slice(MessageFormatV2.OffsetFlags));
+            if ((flags & MessageFormatV2.FlagHasDeliverBy) == 0)
+                return null;
+
+            var binary = BitConverter.IsLittleEndian
+                ? Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref MemoryMarshal.GetReference(_rawV2), MessageFormatV2.OffsetDeliverBy))
+                : BinaryPrimitives.ReadInt64LittleEndian(_rawV2.Slice(MessageFormatV2.OffsetDeliverBy));
+            return DateTime.FromBinary(binary).ToLocalTime();
+        }
+    }
+
+    /// <summary>
+    /// Gets the optional maximum delivery attempts directly from the V2 fixed header without allocation.
+    /// </summary>
+    public int? MaxAttempts
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get
+        {
+            if (!_isRawV2)
+                return _fallbackMessage.MaxAttempts;
+
+            var flags = BitConverter.IsLittleEndian
+                ? Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref MemoryMarshal.GetReference(_rawV2), MessageFormatV2.OffsetFlags))
+                : BinaryPrimitives.ReadUInt16LittleEndian(_rawV2.Slice(MessageFormatV2.OffsetFlags));
+            if ((flags & MessageFormatV2.FlagHasMaxAttempts) == 0)
+                return null;
+
+            return BitConverter.IsLittleEndian
+                ? Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref MemoryMarshal.GetReference(_rawV2), MessageFormatV2.OffsetMaxAttempts))
+                : BinaryPrimitives.ReadInt32LittleEndian(_rawV2.Slice(MessageFormatV2.OffsetMaxAttempts));
+        }
+    }
+
+    /// <summary>
+    /// Zero-copy UTF-8 header lookup directly over LMDB's memory-mapped page.
+    /// </summary>
+    public bool TryGetHeaderUtf8(ReadOnlySpan<byte> keyUtf8, out ReadOnlySpan<byte> valueUtf8)
+    {
+        if (!_isRawV2)
+        {
+            var keyStr = Encoding.UTF8.GetString(keyUtf8);
+            if (_fallbackMessage.TryGetHeader(keyStr, out var strVal) && strVal is not null)
+            {
+                valueUtf8 = Encoding.UTF8.GetBytes(strVal);
+                return true;
+            }
+            valueUtf8 = default;
+            return false;
+        }
+
+        var headerCount = HeaderCount;
+        if (headerCount == 0)
+        {
+            valueUtf8 = default;
+            return false;
+        }
+
+        var qLen = BitConverter.IsLittleEndian
+            ? Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref MemoryMarshal.GetReference(_rawV2), MessageFormatV2.OffsetQueueByteLen))
+            : BinaryPrimitives.ReadUInt16LittleEndian(_rawV2.Slice(MessageFormatV2.OffsetQueueByteLen));
+        var dLen = BitConverter.IsLittleEndian
+            ? Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref MemoryMarshal.GetReference(_rawV2), MessageFormatV2.OffsetDestinationByteLen))
+            : BinaryPrimitives.ReadUInt16LittleEndian(_rawV2.Slice(MessageFormatV2.OffsetDestinationByteLen));
+        var sqLen = BitConverter.IsLittleEndian
+            ? Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref MemoryMarshal.GetReference(_rawV2), MessageFormatV2.OffsetSubQueueByteLen))
+            : BinaryPrimitives.ReadUInt16LittleEndian(_rawV2.Slice(MessageFormatV2.OffsetSubQueueByteLen));
+
+        var pos = MessageFormatV2.HeaderSize + qLen + dLen + sqLen;
+        var limit = _rawV2.Length;
+        for (var i = 0; i < headerCount; i++)
+        {
+            if (pos + sizeof(ushort) * 2 > limit)
+                break;
+
+            var kl = BitConverter.IsLittleEndian
+                ? Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref MemoryMarshal.GetReference(_rawV2), pos))
+                : BinaryPrimitives.ReadUInt16LittleEndian(_rawV2.Slice(pos));
+            var vl = BitConverter.IsLittleEndian
+                ? Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref MemoryMarshal.GetReference(_rawV2), pos + sizeof(ushort)))
+                : BinaryPrimitives.ReadUInt16LittleEndian(_rawV2.Slice(pos + sizeof(ushort)));
+            pos += sizeof(ushort) * 2;
+
+            if (pos + kl + vl > limit)
+                break;
+
+            if (kl == keyUtf8.Length && _rawV2.Slice(pos, kl).SequenceEqual(keyUtf8))
+            {
+                valueUtf8 = _rawV2.Slice(pos + kl, vl);
+                return true;
+            }
+
+            pos += kl + vl;
+        }
+
+        valueUtf8 = default;
+        return false;
+    }
+
+    /// <summary>
+    /// Looks up a header value by string key directly over LMDB's memory-mapped page,
+    /// allocating only the matched header value string on hit.
+    /// </summary>
+    public bool TryGetHeader(string key, out string? value)
+    {
+        if (!_isRawV2)
+            return _fallbackMessage.TryGetHeader(key, out value);
+
+        if (HeaderCount == 0)
+        {
+            value = null;
+            return false;
+        }
+
+        var maxBytes = Encoding.UTF8.GetMaxByteCount(key.Length);
+        Span<byte> stackBuf = maxBytes <= 256 ? stackalloc byte[256] : new byte[maxBytes];
+        var written = Encoding.UTF8.GetBytes(key.AsSpan(), stackBuf);
+        if (TryGetHeaderUtf8(stackBuf[..written], out var valUtf8))
+        {
+            value = valUtf8.IsEmpty ? string.Empty : Encoding.UTF8.GetString(valUtf8);
+            return true;
+        }
+
+        value = null;
+        return false;
+    }
+
+    /// <summary>
     /// Gets the payload length in bytes without touching the payload bytes.
     /// </summary>
     public int DataLength
@@ -312,4 +452,35 @@ public ref struct MessageBatchView
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void SuccessfullyReceivedAll() => _acknowledged = true;
+
+    /// <summary>
+    /// Returns a zero-allocation struct enumerator enabling <c>foreach (var msg in batch)</c> directly over LMDB pages.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public Enumerator GetEnumerator() => new(this);
+
+    /// <summary>
+    /// Zero-allocation <c>ref struct</c> enumerator for <see cref="MessageBatchView"/>.
+    /// </summary>
+    public ref struct Enumerator
+    {
+        private readonly MessageBatchView _batch;
+        private int _index;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal Enumerator(MessageBatchView batch)
+        {
+            _batch = batch;
+            _index = -1;
+        }
+
+        public MessageView Current
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => _batch[_index];
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool MoveNext() => ++_index < _batch.Count;
+    }
 }
