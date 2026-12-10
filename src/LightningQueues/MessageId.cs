@@ -81,7 +81,7 @@ public readonly record struct MessageId
     /// - Bytes 6-7: Counter for strict ordering within same millisecond (big-endian)
     /// - Bytes 8-15: Random bytes for uniqueness
     /// </remarks>
-    private static Guid GenerateGuidComb()
+    internal static Guid GenerateGuidComb()
     {
         var nowTicks = DateTime.UtcNow.Ticks;
         var days = (ushort)((nowTicks - BaseDateTicks) / TimeSpan.TicksPerDay);

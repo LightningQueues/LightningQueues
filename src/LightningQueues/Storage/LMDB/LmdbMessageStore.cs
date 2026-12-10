@@ -1457,15 +1457,39 @@ public class LmdbMessageStore : IMessageStore
         CursorPutOptions reserveFlags,
         bool useAppendData)
     {
+        // Use a fresh monotonic COMB key per incoming chunk rather than msg[0].MessageIdentifier.
+        // At-least-once crash redelivery can re-send msg[0] bundled with different trailing messages;
+        // a unique chunk key guarantees redeliveries never overwrite an existing chunk or get wiped out
+        // by an in-flight consumer DeleteIncomingByStorageKeysFast referencing the older chunk.
         var totalRecordSize = MessageFormatV2.BatchRecordHeaderSize + payloadBytes;
-        var keyVal = CreateMdbValue(16, payloadPtr + MessageFormatV2.OffsetMessageIdentifier);
+        var chunkKey = MessageId.GenerateGuidComb();
         var dataVal = CreateMdbValue(totalRecordSize, null);
+        MDBResultCode rc;
 
-        var rc = Lmdb.mdb_cursor_put(cursorHandle, ref keyVal, ref dataVal, reserveFlags);
-        if (rc == MDBResultCode.KeyExist && useAppendData)
+        if (BitConverter.IsLittleEndian)
         {
-            dataVal = CreateMdbValue(totalRecordSize, null);
-            rc = Lmdb.mdb_cursor_put(cursorHandle, ref keyVal, ref dataVal, CursorPutOptions.ReserveSpace);
+            var keyVal = CreateMdbValue(16, (byte*)&chunkKey);
+            rc = Lmdb.mdb_cursor_put(cursorHandle, ref keyVal, ref dataVal, reserveFlags);
+            if (rc == MDBResultCode.KeyExist && useAppendData)
+            {
+                dataVal = CreateMdbValue(totalRecordSize, null);
+                rc = Lmdb.mdb_cursor_put(cursorHandle, ref keyVal, ref dataVal, CursorPutOptions.ReserveSpace);
+            }
+        }
+        else
+        {
+            Span<byte> keyBytes = stackalloc byte[16];
+            chunkKey.TryWriteBytes(keyBytes);
+            fixed (byte* keyPtr = keyBytes)
+            {
+                var keyVal = CreateMdbValue(16, keyPtr);
+                rc = Lmdb.mdb_cursor_put(cursorHandle, ref keyVal, ref dataVal, reserveFlags);
+                if (rc == MDBResultCode.KeyExist && useAppendData)
+                {
+                    dataVal = CreateMdbValue(totalRecordSize, null);
+                    rc = Lmdb.mdb_cursor_put(cursorHandle, ref keyVal, ref dataVal, CursorPutOptions.ReserveSpace);
+                }
+            }
         }
         ThrowIfError(rc);
 

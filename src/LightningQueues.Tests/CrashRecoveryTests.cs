@@ -8,6 +8,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using LightningDB;
 using LightningQueues.Serialization.V2;
+using LightningQueues.Storage;
 using LightningQueues.Storage.LMDB;
 using Shouldly;
 
@@ -211,7 +212,10 @@ public class CrashRecoveryTests : TestBase
             }
 
             var lostCount = committedIds.Count(id => !receivedIds.ContainsKey(id));
-            lostCount.ShouldBe(0, $"Expected 0 lost messages after SIGKILL recovery out of {committedIds.Count} committed");
+            lostCount.ShouldBe(0,
+                $"Expected 0 lost messages after SIGKILL recovery out of {committedIds.Count} committed " +
+                $"(received={receivedIds.Count}, incomingLeft={receiver.Store.GetPendingIncomingCount("crash_receiver")}, " +
+                $"outgoingLeft={recoveredSender.Store.GetPendingOutgoingCount()})");
             recoveredSender.Store.PersistedOutgoing().Any().ShouldBeFalse();
         }
         finally
@@ -279,5 +283,61 @@ public class CrashRecoveryTests : TestBase
         {
             try { Directory.Delete(dir, true); } catch { }
         }
+    }
+
+    public void incoming_chunk_redelivery_with_same_first_message_never_overwrites_or_loses_new_siblings()
+    {
+        var serializer = new V2MessageSerializer();
+        using var env = LightningEnvironment();
+        using var store = new LmdbMessageStore(env, serializer, LmdbStorageOptions.HighPerformance());
+        store.CreateQueue("q");
+
+        var batch1 = Enumerable.Range(0, 12)
+            .Select(i => Message.Create(BitConverter.GetBytes(i).AsMemory(), "q", "lq.tcp://127.0.0.1:5050"))
+            .ToArray();
+        var batch2New = Enumerable.Range(12, 12)
+            .Select(i => Message.Create(BitConverter.GetBytes(i).AsMemory(), "q", "lq.tcp://127.0.0.1:5050"))
+            .ToArray();
+
+        static RawV2FrameSlice BuildFrame(Message[] msgs)
+        {
+            var total = msgs.Sum(m => V2MessageSerializer.GetSerializedSize(in m));
+            var buf = new byte[total];
+            var pos = 0;
+            for (var i = 0; i < msgs.Length; i++)
+                pos += V2MessageSerializer.WriteMessage(buf.AsSpan(pos), in msgs[i]);
+            return new RawV2FrameSlice(buf, 0, total, msgs.Length, allSameQueue: true);
+        }
+
+        // 1. Initial delivery of [0..11]
+        store.StoreRawIncomingV2Frames([BuildFrame(batch1)], serializer);
+
+        // 2. Consumer reads chunk 1 ([0..11]) and captures its storage key + writeGen, BEFORE deleting it
+        var readGen = store.CaptureWriteGeneration();
+        var msgBuf = new Message[64];
+        var keyBuf = new byte[64 * 16];
+        var firstKey = new byte[16];
+        var lastKey = new byte[16];
+        byte[]? unusedSlab = null;
+        var readCount = store.ReadIncomingBatchWithKeys(
+            "q", msgBuf, ReadOnlySpan<byte>.Empty, ReadOnlySpan<byte>.Empty,
+            firstKey, lastKey, keyBuf, out var storageKeyCount, out _, usePooledSlab: false, ref unusedSlab);
+        readCount.ShouldBe(12);
+        storageKeyCount.ShouldBe(1);
+
+        // 3. Before consumer deletes chunk 1, crash redelivery arrives bundling [0..11] + new [12..23]!
+        var redeliveredWithNew = batch1.Concat(batch2New).ToArray();
+        store.StoreRawIncomingV2Frames([BuildFrame(redeliveredWithNew)], serializer);
+
+        // 4. Now consumer's delayed delete of chunk 1 runs — MUST NOT delete the redelivered chunk containing [12..23]!
+        store.DeleteIncomingByStorageKeysFast("q", keyBuf.AsSpan(0, storageKeyCount * 16), storageKeyCount, readGen);
+
+        // 5. All 12 new messages [12..23] must still be intact in LMDB!
+        var remainingValues = store.PersistedIncoming("q")
+            .Select(m => BitConverter.ToInt32(m.Data.Span))
+            .ToHashSet();
+
+        for (var i = 12; i < 24; i++)
+            remainingValues.ShouldContain(i, $"New message {i} must survive concurrent redelivery + consumer ack");
     }
 }
