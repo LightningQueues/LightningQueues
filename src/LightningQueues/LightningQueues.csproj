@@ -10,7 +10,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <AssemblyName>LightningQueues</AssemblyName>
     <PackageId>LightningQueues</PackageId>
-    <PackageIcon>lighting-qqqs.png</PackageIcon>
+    <PackageIcon>logo.png</PackageIcon>
     <PackageTags>queue;lightning;messaging;store-and-forward;</PackageTags>
     <PackageProjectUrl>https://github.com/LightningQueues/LightningQueues</PackageProjectUrl>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
@@ -19,7 +19,7 @@
   
   <ItemGroup>
     <None Include="$(MSBuildThisFileDirectory)..\..\readme.md" Pack="true" Visible="false" PackagePath="\" />
-    <None Include="$(MSBuildThisFileDirectory)..\..\lighting-qqqs.png" Pack="true" Visible="false" PackagePath="\" />
+    <None Include="$(MSBuildThisFileDirectory)..\..\logo.png" Pack="true" Visible="false" PackagePath="\" />
   </ItemGroup>
 
   <ItemGroup>
