@@ -9,7 +9,6 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using LightningDB;
-using LightningDB.Native;
 using LightningQueues.Serialization;
 using LightningQueues.Serialization.V2;
 
@@ -19,20 +18,19 @@ public class LmdbMessageStore : IMessageStore
 {
     private const string OutgoingQueue = "outgoing";
     private const int MaxPooledReadTransactions = 8;
-    private const int Utf8DbiCacheSize = 64;
-    private const int Utf8DbiCacheMask = Utf8DbiCacheSize - 1;
+    private const int Utf8DbCacheSize = 64;
+    private const int Utf8DbCacheMask = Utf8DbCacheSize - 1;
     private const int MaxStorageChunkMessages = 512;
     private const int MaxStorageChunkBytes = 240 * 1024;
 
     private readonly ReaderWriterLockSlim? _rwLock;
     private readonly Lock _writeLock = new();
     private readonly LightningEnvironment _environment;
-    private readonly IntPtr _envHandle;
-    private readonly uint _outgoingDbi;
+    private readonly LightningDatabase _outgoingDb;
     private readonly IMessageSerializer _serializer;
     private readonly V2MessageSerializer? _v2Serializer;
     private readonly ConcurrentDictionary<string, LightningDatabase> _cachedDatabases;
-    private readonly Utf8DbiCacheEntry?[] _utf8DbiCache = new Utf8DbiCacheEntry?[Utf8DbiCacheSize];
+    private readonly Utf8DatabaseCacheEntry?[] _utf8DbCache = new Utf8DatabaseCacheEntry?[Utf8DbCacheSize];
     private readonly IComparer<MDBValue>? _keyComparer;
     private readonly bool _useAppendData;
     private readonly bool _useReserveSpace;
@@ -75,15 +73,9 @@ public class LmdbMessageStore : IMessageStore
         else _writeLock.Exit();
     }
 
-    internal bool TryGetQueueDbi(string queueName, out uint dbi)
+    internal bool TryGetQueueDatabase(string queueName, out LightningDatabase? db)
     {
-        if (_cachedDatabases.TryGetValue(queueName, out var cachedDb))
-        {
-            dbi = GetDatabaseHandle(cachedDb);
-            return true;
-        }
-        dbi = 0;
-        return false;
+        return _cachedDatabases.TryGetValue(queueName, out db);
     }
 
     [ThreadStatic]
@@ -98,86 +90,76 @@ public class LmdbMessageStore : IMessageStore
         public readonly int Length = length;
     }
 
-    private sealed class Utf8DbiCacheEntry(byte[] utf8Bytes, uint dbi)
+    private sealed class Utf8DatabaseCacheEntry(byte[] utf8Bytes, LightningDatabase database)
     {
         public readonly byte[] Utf8Bytes = utf8Bytes;
-        public readonly uint Dbi = dbi;
+        public readonly LightningDatabase Database = database;
     }
 
-    private sealed class PooledReadSession(IntPtr txnHandle) : IDisposable
+    private sealed class PooledReadSession(LightningTransaction txn) : IDisposable
     {
-        public IntPtr TxnHandle = txnHandle;
-        public uint LastDbi;
-        public IntPtr LastCursor;
-        public Dictionary<uint, IntPtr>? ExtraCursors;
+        public LightningTransaction? Txn = txn;
+        public LightningDatabase? LastDb;
+        public LightningCursor? LastCursor;
+        public Dictionary<LightningDatabase, LightningCursor>? ExtraCursors;
 
-        public IntPtr GetOrRenewCursor(uint dbi)
+        public LightningCursor GetOrRenewCursor(LightningDatabase db)
         {
-            if (LastCursor != IntPtr.Zero && LastDbi == dbi)
+            var txn = Txn!;
+            if (LastCursor is not null && ReferenceEquals(LastDb, db))
             {
-                if (Lmdb.mdb_cursor_renew(TxnHandle, LastCursor) == MDBResultCode.Success)
+                if (LastCursor.Renew(txn) == MDBResultCode.Success)
                     return LastCursor;
-                Lmdb.mdb_cursor_close(LastCursor);
-                LastCursor = IntPtr.Zero;
+                LastCursor.Dispose();
+                LastCursor = null;
+                LastDb = null;
             }
 
-            if (LastCursor == IntPtr.Zero)
+            if (LastCursor is null)
             {
-                ThrowIfError(Lmdb.mdb_cursor_open(TxnHandle, dbi, out var cursor));
-                LastDbi = dbi;
+                var cursor = txn.CreateCursor(db);
+                LastDb = db;
                 LastCursor = cursor;
                 return cursor;
             }
 
-            ExtraCursors ??= new Dictionary<uint, IntPtr>(4);
-            if (ExtraCursors.TryGetValue(dbi, out var existing))
+            ExtraCursors ??= new Dictionary<LightningDatabase, LightningCursor>(4);
+            if (ExtraCursors.TryGetValue(db, out var existing))
             {
-                if (Lmdb.mdb_cursor_renew(TxnHandle, existing) == MDBResultCode.Success)
+                if (existing.Renew(txn) == MDBResultCode.Success)
                     return existing;
-                Lmdb.mdb_cursor_close(existing);
-                ExtraCursors.Remove(dbi);
+                existing.Dispose();
+                ExtraCursors.Remove(db);
             }
 
-            ThrowIfError(Lmdb.mdb_cursor_open(TxnHandle, dbi, out var newCursor));
-            ExtraCursors[dbi] = newCursor;
+            var newCursor = txn.CreateCursor(db);
+            ExtraCursors[db] = newCursor;
             return newCursor;
         }
 
         public void Dispose()
         {
-            if (LastCursor != IntPtr.Zero)
+            if (LastCursor is not null)
             {
-                Lmdb.mdb_cursor_close(LastCursor);
-                LastCursor = IntPtr.Zero;
+                LastCursor.Dispose();
+                LastCursor = null;
+                LastDb = null;
             }
 
             if (ExtraCursors is not null)
             {
                 foreach (var kvp in ExtraCursors)
-                    Lmdb.mdb_cursor_close(kvp.Value);
+                    kvp.Value.Dispose();
                 ExtraCursors.Clear();
             }
 
-            if (TxnHandle != IntPtr.Zero)
+            if (Txn is not null)
             {
-                Lmdb.mdb_txn_abort(TxnHandle);
-                TxnHandle = IntPtr.Zero;
+                Txn.Dispose();
+                Txn = null;
             }
         }
     }
-
-    // Zero-overhead accessors for LMDB native handles to enable direct native hot paths and MDB_RESERVE
-    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_handle")]
-    private static extern ref IntPtr GetEnvironmentHandle(LightningEnvironment env);
-
-    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_handle")]
-    private static extern ref IntPtr GetTransactionHandle(LightningTransaction tx);
-
-    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_handle")]
-    private static extern ref uint GetDatabaseHandle(LightningDatabase db);
-
-    [UnsafeAccessor(UnsafeAccessorKind.Constructor)]
-    private static extern unsafe MDBValue CreateMdbValue(int size, byte* buffer);
 
     // Unified write-transaction coalescer (strict single-thread LMDB txn affinity + 0-message-loss ACID durability):
     // When uncontended, callers take TryEnterWrite() directly with zero overhead.
@@ -214,7 +196,7 @@ public class LmdbMessageStore : IMessageStore
     {
         public PendingWriteKind Kind;
         public bool IsAsync;
-        public uint Dbi;
+        public LightningDatabase? Database;
         public nint Ptr;
         public int Count;
         public int Offset;
@@ -642,42 +624,30 @@ public class LmdbMessageStore : IMessageStore
             BumpOutgoingWriteGeneration();
 
         // Single synchronous LMDB write transaction on the leader thread for ALL coalesced ops (1 fsync!)
-        ThrowIfError(Lmdb.mdb_txn_begin(_envHandle, IntPtr.Zero, TransactionBeginFlags.None, out var txn));
-        var txnFinalized = false;
-        try
+        using (var txn = _environment.BeginTransaction())
         {
-            ExecuteOpsInSingleTxn(txn, ops, frames, memBatches, canTruncateIncoming, canTruncateOutgoing);
-            txnFinalized = true;
-            ThrowIfError(Lmdb.mdb_txn_commit(txn));
-            return;
-        }
-        catch (Exception) when (count > 1)
-        {
-            // Abort combined transaction and isolate each op in its own mini-transaction so one bad op
-            // (e.g., QueueDoesNotExistException) never fails unrelated healthy ops in the same batch.
-            if (!txnFinalized)
+            try
             {
-                Lmdb.mdb_txn_abort(txn);
-                txnFinalized = true;
+                ExecuteOpsInSingleTxn(txn, ops, frames, memBatches, canTruncateIncoming, canTruncateOutgoing);
+                ThrowIfError(txn.Commit());
+                return;
             }
-        }
-        finally
-        {
-            if (!txnFinalized)
-                Lmdb.mdb_txn_abort(txn);
+            catch (Exception) when (count > 1)
+            {
+                // Abort combined transaction via Dispose and isolate each op in its own mini-transaction so one bad op
+                // (e.g., QueueDoesNotExistException) never fails unrelated healthy ops in the same batch.
+            }
         }
 
         // Isolated per-op fallback (still strictly synchronous on leader thread under _writeLock)
         var opsSpan = CollectionsMarshal.AsSpan(ops);
         for (var i = 0; i < count; i++)
         {
-            ThrowIfError(Lmdb.mdb_txn_begin(_envHandle, IntPtr.Zero, TransactionBeginFlags.None, out var singleTxn));
-            var singleFinalized = false;
+            using var singleTxn = _environment.BeginTransaction();
             try
             {
                 ExecuteSingleOpInTxn(singleTxn, in opsSpan[i], frames, memBatches, canTruncateIncoming: false, canTruncateOutgoing: false);
-                singleFinalized = true;
-                ThrowIfError(Lmdb.mdb_txn_commit(singleTxn));
+                ThrowIfError(singleTxn.Commit());
             }
             catch (Exception opEx)
             {
@@ -689,16 +659,11 @@ public class LmdbMessageStore : IMessageStore
                     batchHandle.PerOpErrors[i] = opEx;
                 }
             }
-            finally
-            {
-                if (!singleFinalized)
-                    Lmdb.mdb_txn_abort(singleTxn);
-            }
         }
     }
 
-    private unsafe void ExecuteOpsInSingleTxn(
-        IntPtr txn,
+    private void ExecuteOpsInSingleTxn(
+        LightningTransaction txn,
         List<PendingWriteOp> ops,
         List<RawV2FrameSlice> frames,
         List<ReadOnlyMemory<byte>> memBatches,
@@ -720,17 +685,15 @@ public class LmdbMessageStore : IMessageStore
                     i++;
                 }
 
-                var cursor = IntPtr.Zero;
+                var cursor = txn.CreateValueCursor(_outgoingDb);
                 try
                 {
-                    ThrowIfError(Lmdb.mdb_cursor_open(txn, _outgoingDbi, out cursor));
                     V2MessageSerializer.EncodeMruCache mru = default;
-                    StoreOutgoingBatchSpanNativeCursor(cursor, CollectionsMarshal.AsSpan(_leaderOutgoingScratch), ref mru);
+                    StoreOutgoingBatchSpanCursor(ref cursor, CollectionsMarshal.AsSpan(_leaderOutgoingScratch), ref mru);
                 }
                 finally
                 {
-                    if (cursor != IntPtr.Zero)
-                        Lmdb.mdb_cursor_close(cursor);
+                    cursor.Dispose();
                     _leaderOutgoingScratch.Clear();
                 }
                 continue;
@@ -742,7 +705,7 @@ public class LmdbMessageStore : IMessageStore
     }
 
     private unsafe void ExecuteSingleOpInTxn(
-        IntPtr txn,
+        LightningTransaction txn,
         in PendingWriteOp op,
         List<RawV2FrameSlice> frames,
         List<ReadOnlyMemory<byte>> memBatches,
@@ -753,49 +716,43 @@ public class LmdbMessageStore : IMessageStore
         {
             case PendingWriteKind.StoreOutgoingSingle:
             {
-                var cursor = IntPtr.Zero;
+                var cursor = txn.CreateValueCursor(_outgoingDb);
                 try
                 {
-                    ThrowIfError(Lmdb.mdb_cursor_open(txn, _outgoingDbi, out cursor));
                     V2MessageSerializer.EncodeMruCache mru = default;
-                    StoreOutgoingNativeCursor(cursor, in op.Message, ref mru);
+                    StoreOutgoingCursor(ref cursor, in op.Message, ref mru);
                 }
                 finally
                 {
-                    if (cursor != IntPtr.Zero)
-                        Lmdb.mdb_cursor_close(cursor);
+                    cursor.Dispose();
                 }
                 break;
             }
             case PendingWriteKind.StoreOutgoingBatch:
             {
-                var cursor = IntPtr.Zero;
+                var cursor = txn.CreateValueCursor(_outgoingDb);
                 try
                 {
-                    ThrowIfError(Lmdb.mdb_cursor_open(txn, _outgoingDbi, out cursor));
                     V2MessageSerializer.EncodeMruCache mru = default;
-                    StoreOutgoingBatchSpanNativeCursor(cursor, op.MessagesArray.AsSpan(op.Offset, op.Count), ref mru);
+                    StoreOutgoingBatchSpanCursor(ref cursor, op.MessagesArray.AsSpan(op.Offset, op.Count), ref mru);
                 }
                 finally
                 {
-                    if (cursor != IntPtr.Zero)
-                        Lmdb.mdb_cursor_close(cursor);
+                    cursor.Dispose();
                 }
                 break;
             }
             case PendingWriteKind.StoreIncomingSingle:
             {
-                var cursor = IntPtr.Zero;
+                var cursor = txn.CreateValueCursor(op.Database!);
                 try
                 {
-                    ThrowIfError(Lmdb.mdb_cursor_open(txn, op.Dbi, out cursor));
                     V2MessageSerializer.EncodeMruCache mru = default;
-                    StoreOutgoingNativeCursor(cursor, in op.Message, ref mru);
+                    StoreOutgoingCursor(ref cursor, in op.Message, ref mru);
                 }
                 finally
                 {
-                    if (cursor != IntPtr.Zero)
-                        Lmdb.mdb_cursor_close(cursor);
+                    cursor.Dispose();
                 }
                 break;
             }
@@ -820,7 +777,7 @@ public class LmdbMessageStore : IMessageStore
             case PendingWriteKind.DeleteIncomingByStorageKeys:
                 ExecuteDeleteIncomingByStorageKeysInTxn(
                     txn,
-                    op.Dbi,
+                    op.Database!,
                     new ReadOnlySpan<byte>((void*)op.Ptr, op.Count * 16),
                     op.Count,
                     canTruncateIncoming);
@@ -828,13 +785,13 @@ public class LmdbMessageStore : IMessageStore
             case PendingWriteKind.DeleteIncomingByStorageKeysArray:
                 ExecuteDeleteIncomingByStorageKeysInTxn(
                     txn,
-                    op.Dbi,
+                    op.Database!,
                     op.KeysArray.AsSpan(0, op.Count * 16),
                     op.Count,
                     canTruncateIncoming);
                 break;
             case PendingWriteKind.SuccessfullyReceivedSingle:
-                DeleteSingleKeyNative(txn, op.Dbi, op.MessageId);
+                DeleteSingleKey(txn, op.Database!, op.MessageId);
                 break;
         }
     }
@@ -875,9 +832,8 @@ public class LmdbMessageStore : IMessageStore
         if (_useManagedReadLock)
             _rwLock = new ReaderWriterLockSlim(LockRecursionPolicy.SupportsRecursion);
 
-        _envHandle = GetEnvironmentHandle(_environment);
         CreateQueue(OutgoingQueue);
-        _outgoingDbi = GetDatabaseHandle(GetCachedDatabase(OutgoingQueue));
+        _outgoingDb = GetCachedDatabase(OutgoingQueue);
     }
 
     private PooledReadSession RentReadSession()
@@ -885,12 +841,12 @@ public class LmdbMessageStore : IMessageStore
         if (!_useManagedReadLock && _readSessionPool.TryDequeue(out var pooled))
         {
             Interlocked.Decrement(ref _readSessionPoolCount);
-            if (Lmdb.mdb_txn_renew(pooled.TxnHandle) == MDBResultCode.Success)
+            if (pooled.Txn!.Renew() == MDBResultCode.Success)
                 return pooled;
             pooled.Dispose();
         }
 
-        ThrowIfError(Lmdb.mdb_txn_begin(_envHandle, IntPtr.Zero, TransactionBeginFlags.ReadOnly, out var txn));
+        var txn = _environment.BeginTransaction(TransactionBeginFlags.ReadOnly);
         return new PooledReadSession(txn);
     }
 
@@ -898,7 +854,7 @@ public class LmdbMessageStore : IMessageStore
     {
         if (!_useManagedReadLock && !_disposed && Volatile.Read(ref _readSessionPoolCount) < MaxPooledReadTransactions)
         {
-            Lmdb.mdb_txn_reset(session.TxnHandle);
+            session.Txn!.Reset();
             _readSessionPool.Enqueue(session);
             Interlocked.Increment(ref _readSessionPoolCount);
             return;
@@ -907,125 +863,88 @@ public class LmdbMessageStore : IMessageStore
         session.Dispose();
     }
 
-    private static unsafe MDBResultCode PutV2ReservedNativeCursor(
-        IntPtr cursorHandle,
-        ReadOnlySpan<byte> keyId16,
+    private static MDBResultCode PutV2ReservedCursor(
+        ref LightningValueCursor cursor,
+        scoped ReadOnlySpan<byte> keyId16,
         in Message message,
         bool useAppendData,
         ref V2MessageSerializer.EncodeMruCache mru)
     {
+        var flags = useAppendData ? CursorPutOptions.AppendData : CursorPutOptions.None;
+
         if (V2MessageSerializer.TryPrepareFastWrite(in message, ref mru, out var prepared))
         {
-            fixed (byte* keyPtr = keyId16)
-            {
-                var keyVal = CreateMdbValue(keyId16.Length, keyPtr);
-                var dataVal = CreateMdbValue(prepared.TotalLength, null);
-                var flags = useAppendData
-                    ? CursorPutOptions.ReserveSpace | CursorPutOptions.AppendData
-                    : CursorPutOptions.ReserveSpace;
-
-                var rc = Lmdb.mdb_cursor_put(cursorHandle, ref keyVal, ref dataVal, flags);
-                if (rc == MDBResultCode.KeyExist && useAppendData)
-                {
-                    dataVal = CreateMdbValue(prepared.TotalLength, null);
-                    rc = Lmdb.mdb_cursor_put(cursorHandle, ref keyVal, ref dataVal, CursorPutOptions.ReserveSpace);
-                }
-
-                if (rc != MDBResultCode.Success)
-                    return rc;
-
-                V2MessageSerializer.WritePreparedFast(dataVal.AsWritableSpan(), in message, in prepared);
-                return MDBResultCode.Success;
-            }
-        }
-
-        var exactSize = V2MessageSerializer.GetSerializedSize(in message);
-
-        fixed (byte* keyPtr = keyId16)
-        {
-            var keyVal = CreateMdbValue(keyId16.Length, keyPtr);
-            var dataVal = CreateMdbValue(exactSize, null);
-            var flags = useAppendData
-                ? CursorPutOptions.ReserveSpace | CursorPutOptions.AppendData
-                : CursorPutOptions.ReserveSpace;
-
-            var rc = Lmdb.mdb_cursor_put(cursorHandle, ref keyVal, ref dataVal, flags);
+            var rc = cursor.Reserve(keyId16, prepared.TotalLength, out var reserved, flags);
             if (rc == MDBResultCode.KeyExist && useAppendData)
-            {
-                dataVal = CreateMdbValue(exactSize, null);
-                rc = Lmdb.mdb_cursor_put(cursorHandle, ref keyVal, ref dataVal, CursorPutOptions.ReserveSpace);
-            }
+                rc = cursor.Reserve(keyId16, prepared.TotalLength, out reserved, CursorPutOptions.None);
 
             if (rc != MDBResultCode.Success)
                 return rc;
 
-            V2MessageSerializer.WriteMessage(dataVal.AsWritableSpan(), in message);
+            V2MessageSerializer.WritePreparedFast(reserved, in message, in prepared);
             return MDBResultCode.Success;
         }
+
+        var exactSize = V2MessageSerializer.GetSerializedSize(in message);
+        var slowRc = cursor.Reserve(keyId16, exactSize, out var slowReserved, flags);
+        if (slowRc == MDBResultCode.KeyExist && useAppendData)
+            slowRc = cursor.Reserve(keyId16, exactSize, out slowReserved, CursorPutOptions.None);
+
+        if (slowRc != MDBResultCode.Success)
+            return slowRc;
+
+        V2MessageSerializer.WriteMessage(slowReserved, in message);
+        return MDBResultCode.Success;
     }
 
-    private static unsafe MDBResultCode PutNativeCursor(IntPtr cursorHandle, ReadOnlySpan<byte> keyId, ReadOnlySpan<byte> data, bool useAppendData)
+    private static MDBResultCode PutCursor(ref LightningValueCursor cursor, scoped ReadOnlySpan<byte> keyId, scoped ReadOnlySpan<byte> data, bool useAppendData)
     {
-        fixed (byte* keyPtr = keyId)
-        fixed (byte* dataPtr = data)
-        {
-            var keyVal = CreateMdbValue(keyId.Length, keyPtr);
-            var dataVal = CreateMdbValue(data.Length, dataPtr);
-            var flags = useAppendData ? CursorPutOptions.AppendData : CursorPutOptions.None;
-            var rc = Lmdb.mdb_cursor_put(cursorHandle, ref keyVal, ref dataVal, flags);
-            if (rc == MDBResultCode.KeyExist && useAppendData)
-                rc = Lmdb.mdb_cursor_put(cursorHandle, ref keyVal, ref dataVal, CursorPutOptions.None);
-            return rc;
-        }
+        var flags = useAppendData ? CursorPutOptions.AppendData : CursorPutOptions.None;
+        var rc = cursor.Put(keyId, data, flags);
+        if (rc == MDBResultCode.KeyExist && useAppendData)
+            rc = cursor.Put(keyId, data, CursorPutOptions.None);
+        return rc;
     }
 
-    private static unsafe void DeleteKeyWithNativePinnedCursor(IntPtr cursorHandle, ReadOnlySpan<byte> id, bool isFirst)
+    private static void DeleteKeyWithPinnedCursor(ref LightningValueCursor cursor, scoped ReadOnlySpan<byte> id, bool isFirst)
     {
-        MDBValue keyVal = default;
-        MDBValue dataVal = default;
         if (!isFirst)
         {
-            if (Lmdb.mdb_cursor_get(cursorHandle, ref keyVal, ref dataVal, CursorOperation.GetCurrent) == MDBResultCode.Success
-                && keyVal.AsSpan().SequenceEqual(id))
+            if (cursor.GetCurrent() == MDBResultCode.Success && cursor.CurrentKey.SequenceEqual(id))
             {
-                ThrowIfError(Lmdb.mdb_cursor_del(cursorHandle, CursorDeleteOption.None));
+                ThrowIfError(cursor.Delete());
                 return;
             }
         }
 
-        fixed (byte* keyPtr = id)
+        var rc = cursor.Set(id);
+        if (rc == MDBResultCode.Success)
         {
-            keyVal = CreateMdbValue(id.Length, keyPtr);
-            var rc = Lmdb.mdb_cursor_get(cursorHandle, ref keyVal, ref dataVal, CursorOperation.Set);
-            if (rc == MDBResultCode.Success)
-            {
-                ThrowIfError(Lmdb.mdb_cursor_del(cursorHandle, CursorDeleteOption.None));
-            }
-            else if (rc != MDBResultCode.NotFound)
-            {
-                throw new StorageException("Error with LightningDB delete operation", rc);
-            }
+            ThrowIfError(cursor.Delete());
+        }
+        else if (rc != MDBResultCode.NotFound)
+        {
+            throw new StorageException("Error with LightningDB delete operation", rc);
         }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private uint GetCachedDbiFromUtf8(ReadOnlySpan<byte> queueNameUtf8)
+    private LightningDatabase GetCachedDatabaseFromUtf8Fast(ReadOnlySpan<byte> queueNameUtf8)
     {
-        var slot = HashUtf8Bytes(queueNameUtf8) & Utf8DbiCacheMask;
-        var entry = _utf8DbiCache[slot];
+        var slot = HashUtf8Bytes(queueNameUtf8) & Utf8DbCacheMask;
+        var entry = _utf8DbCache[slot];
         if (entry is not null && queueNameUtf8.SequenceEqual(entry.Utf8Bytes))
-            return entry.Dbi;
+            return entry.Database;
 
-        return GetCachedDbiFromUtf8Slow(queueNameUtf8, slot);
+        return GetCachedDatabaseFromUtf8Slow(queueNameUtf8, slot);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private uint GetCachedDbiFromUtf8Slow(ReadOnlySpan<byte> queueNameUtf8, int slot)
+    private LightningDatabase GetCachedDatabaseFromUtf8Slow(ReadOnlySpan<byte> queueNameUtf8, int slot)
     {
         var db = GetCachedDatabaseFromUtf8(queueNameUtf8);
-        var dbi = GetDatabaseHandle(db);
-        _utf8DbiCache[slot] = new Utf8DbiCacheEntry(queueNameUtf8.ToArray(), dbi);
-        return dbi;
+        _utf8DbCache[slot] = new Utf8DatabaseCacheEntry(queueNameUtf8.ToArray(), db);
+        return db;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1049,33 +968,20 @@ public class LmdbMessageStore : IMessageStore
         return (int)h;
     }
 
-    private static unsafe MDBResultCode PutV2Reserved(LightningTransaction tx, LightningDatabase db, ReadOnlySpan<byte> keyId16, in Message message, bool useAppendData)
+    private static MDBResultCode PutV2Reserved(LightningTransaction tx, LightningDatabase db, ReadOnlySpan<byte> keyId16, in Message message, bool useAppendData)
     {
         var exactSize = V2MessageSerializer.GetSerializedSize(in message);
-        var txHandle = GetTransactionHandle(tx);
-        var dbHandle = GetDatabaseHandle(db);
+        var flags = useAppendData ? PutOptions.AppendData : PutOptions.None;
 
-        fixed (byte* keyPtr = keyId16)
-        {
-            var keyVal = CreateMdbValue(keyId16.Length, keyPtr);
-            var dataVal = CreateMdbValue(exactSize, null);
-            var flags = useAppendData
-                ? PutOptions.ReserveSpace | PutOptions.AppendData
-                : PutOptions.ReserveSpace;
+        var rc = tx.Reserve(db, keyId16, exactSize, out var reserved, flags);
+        if (rc == MDBResultCode.KeyExist && useAppendData)
+            rc = tx.Reserve(db, keyId16, exactSize, out reserved, PutOptions.None);
 
-            var rc = Lmdb.mdb_put(txHandle, dbHandle, ref keyVal, ref dataVal, flags);
-            if (rc == MDBResultCode.KeyExist && useAppendData)
-            {
-                dataVal = CreateMdbValue(exactSize, null);
-                rc = Lmdb.mdb_put(txHandle, dbHandle, ref keyVal, ref dataVal, PutOptions.ReserveSpace);
-            }
+        if (rc != MDBResultCode.Success)
+            return rc;
 
-            if (rc != MDBResultCode.Success)
-                return rc;
-
-            V2MessageSerializer.WriteMessage(dataVal.AsWritableSpan(), in message);
-            return MDBResultCode.Success;
-        }
+        V2MessageSerializer.WriteMessage(reserved, in message);
+        return MDBResultCode.Success;
     }
 
     private void EnterRead()
@@ -1244,7 +1150,7 @@ public class LmdbMessageStore : IMessageStore
     /// stores contiguous chunks (up to 512 messages / 240 KB) as single V2 batch records via MDB_RESERVE,
     /// turning 512 B+tree puts and 512 later deletes into 1 put and 1 delete ("Wire Frame == Storage Record").
     /// </summary>
-    public unsafe void StoreRawIncomingV2Frames(ReadOnlySpan<RawV2FrameSlice> frames, IMessageSerializer serializer)
+    public void StoreRawIncomingV2Frames(ReadOnlySpan<RawV2FrameSlice> frames, IMessageSerializer serializer)
     {
         CheckDisposed();
         if (frames.IsEmpty)
@@ -1255,19 +1161,9 @@ public class LmdbMessageStore : IMessageStore
             try
             {
                 BumpWriteGeneration();
-                ThrowIfError(Lmdb.mdb_txn_begin(_envHandle, IntPtr.Zero, TransactionBeginFlags.None, out var txn));
-                var txnFinalized = false;
-                try
-                {
-                    ExecuteStoreRawIncomingV2FramesInTxn(txn, frames);
-                    txnFinalized = true;
-                    ThrowIfError(Lmdb.mdb_txn_commit(txn));
-                }
-                finally
-                {
-                    if (!txnFinalized)
-                        Lmdb.mdb_txn_abort(txn);
-                }
+                using var txn = _environment.BeginTransaction();
+                ExecuteStoreRawIncomingV2FramesInTxn(txn, frames);
+                ThrowIfError(txn.Commit());
             }
             finally
             {
@@ -1279,14 +1175,13 @@ public class LmdbMessageStore : IMessageStore
         EnqueueOrLeadCoalescedWrite(new PendingWriteOp { Kind = PendingWriteKind.StoreRawIncomingV2Frames }, frames: frames);
     }
 
-    private unsafe void ExecuteStoreRawIncomingV2FramesInTxn(IntPtr txn, ReadOnlySpan<RawV2FrameSlice> frames)
+    private void ExecuteStoreRawIncomingV2FramesInTxn(LightningTransaction txn, ReadOnlySpan<RawV2FrameSlice> frames)
     {
-        var currentCursor = IntPtr.Zero;
-        uint currentDbi = 0;
+        LightningValueCursor currentCursor = default;
+        LightningDatabase? currentDb = null;
         Span<byte> lastQueueBuf = stackalloc byte[128];
         var lastQueueLen = -1;
         var putFlags = _useAppendData ? CursorPutOptions.AppendData : CursorPutOptions.None;
-        var reserveFlags = _useAppendData ? CursorPutOptions.ReserveSpace | CursorPutOptions.AppendData : CursorPutOptions.ReserveSpace;
         var canChunk = _v2Serializer is not null;
 
         try
@@ -1299,206 +1194,173 @@ public class LmdbMessageStore : IMessageStore
                 if (msgCount <= 0)
                     continue;
 
-                fixed (byte* basePtr = &frame.Buffer[frame.Offset])
+                var frameSpan = frame.Buffer.AsSpan(frame.Offset, frameLength);
+
+                if (canChunk && frame.AllSameQueue && msgCount >= 2)
                 {
-                    if (canChunk && frame.AllSameQueue && msgCount >= 2)
+                    var queueLen = BitConverter.IsLittleEndian
+                        ? Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref MemoryMarshal.GetReference(frameSpan), MessageFormatV2.OffsetQueueByteLen))
+                        : System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(frameSpan.Slice(MessageFormatV2.OffsetQueueByteLen, 2));
+                    var queueSpan = frameSpan.Slice(MessageFormatV2.HeaderSize, queueLen);
+
+                    if (currentDb is null
+                        || lastQueueLen != queueLen
+                        || (queueLen <= lastQueueBuf.Length && !queueSpan.SequenceEqual(lastQueueBuf[..lastQueueLen])))
                     {
-                        var queueLen = BitConverter.IsLittleEndian
-                            ? Unsafe.ReadUnaligned<ushort>(basePtr + MessageFormatV2.OffsetQueueByteLen)
-                            : System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(new ReadOnlySpan<byte>(basePtr + MessageFormatV2.OffsetQueueByteLen, 2));
-                        var queueSpan = new ReadOnlySpan<byte>(basePtr + MessageFormatV2.HeaderSize, queueLen);
-
-                        if (currentCursor == IntPtr.Zero
-                            || lastQueueLen != queueLen
-                            || (queueLen <= lastQueueBuf.Length && !queueSpan.SequenceEqual(lastQueueBuf[..lastQueueLen])))
+                        var db = GetCachedDatabaseFromUtf8Fast(queueSpan);
+                        if (currentDb is null || !ReferenceEquals(db, currentDb))
                         {
-                            var dbi = GetCachedDbiFromUtf8(queueSpan);
-                            if (currentCursor == IntPtr.Zero || dbi != currentDbi)
-                            {
-                                if (currentCursor != IntPtr.Zero)
-                                {
-                                    Lmdb.mdb_cursor_close(currentCursor);
-                                    currentCursor = IntPtr.Zero;
-                                }
-                                ThrowIfError(Lmdb.mdb_cursor_open(txn, dbi, out currentCursor));
-                                currentDbi = dbi;
-                            }
-
-                            if (queueLen <= lastQueueBuf.Length)
-                            {
-                                queueSpan.CopyTo(lastQueueBuf);
-                                lastQueueLen = queueLen;
-                            }
-                            else
-                            {
-                                lastQueueLen = -1;
-                            }
+                            if (currentDb is not null)
+                                currentCursor.Dispose();
+                            currentCursor = txn.CreateValueCursor(db);
+                            currentDb = db;
                         }
 
-                        if (msgCount <= MaxStorageChunkMessages && frameLength <= MaxStorageChunkBytes)
+                        if (queueLen <= lastQueueBuf.Length)
                         {
-                            // Whole wire frame becomes 1 single LMDB batch record via MDB_RESERVE!
-                            StoreRawBatchChunkNative(currentCursor, basePtr, frameLength, msgCount, reserveFlags, _useAppendData);
-                            _hasBatchRecords = true;
+                            queueSpan.CopyTo(lastQueueBuf);
+                            lastQueueLen = queueLen;
                         }
                         else
                         {
-                            // Sub-chunk large frames cleanly on message boundaries (<= 512 msgs / <= 240 KB)
-                            var pos = 0;
-                            var remainingMsgs = msgCount;
-                            while (remainingMsgs > 0)
-                            {
-                                var chunkStart = pos;
-                                var chunkMsgs = 0;
-                                while (remainingMsgs > 0 && chunkMsgs < MaxStorageChunkMessages)
-                                {
-                                    var msgLen = BitConverter.IsLittleEndian
-                                        ? Unsafe.ReadUnaligned<int>(basePtr + pos + MessageFormatV2.OffsetTotalLength)
-                                        : System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(new ReadOnlySpan<byte>(basePtr + pos, 4));
-                                    if (chunkMsgs > 0 && (pos - chunkStart) + msgLen > MaxStorageChunkBytes)
-                                        break;
-                                    pos += msgLen;
-                                    chunkMsgs++;
-                                    remainingMsgs--;
-                                }
-
-                                var chunkBytes = pos - chunkStart;
-                                if (chunkMsgs == 1)
-                                {
-                                    var msgPtr = basePtr + chunkStart;
-                                    var keyVal = CreateMdbValue(16, msgPtr + MessageFormatV2.OffsetMessageIdentifier);
-                                    var dataVal = CreateMdbValue(chunkBytes, msgPtr);
-                                    var rc = Lmdb.mdb_cursor_put(currentCursor, ref keyVal, ref dataVal, putFlags);
-                                    if (rc == MDBResultCode.KeyExist && _useAppendData)
-                                        rc = Lmdb.mdb_cursor_put(currentCursor, ref keyVal, ref dataVal, CursorPutOptions.None);
-                                    ThrowIfError(rc);
-                                }
-                                else
-                                {
-                                    StoreRawBatchChunkNative(currentCursor, basePtr + chunkStart, chunkBytes, chunkMsgs, reserveFlags, _useAppendData);
-                                    _hasBatchRecords = true;
-                                }
-                            }
-
-                            if (pos != frameLength)
-                                throw new FormatException($"Trailing bytes after V2 frame: expected {frameLength}, consumed {pos}");
+                            lastQueueLen = -1;
                         }
-
-                        continue;
                     }
 
-                    var singlePos = 0;
-                    for (var m = 0; m < msgCount; m++)
+                    if (msgCount <= MaxStorageChunkMessages && frameLength <= MaxStorageChunkBytes)
                     {
-                        var msgPtr = basePtr + singlePos;
-                        var totalLen = BitConverter.IsLittleEndian
-                            ? Unsafe.ReadUnaligned<int>(msgPtr + MessageFormatV2.OffsetTotalLength)
-                            : System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(new ReadOnlySpan<byte>(msgPtr, 4));
-                        var queueLen = BitConverter.IsLittleEndian
-                            ? Unsafe.ReadUnaligned<ushort>(msgPtr + MessageFormatV2.OffsetQueueByteLen)
-                            : System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(new ReadOnlySpan<byte>(msgPtr + MessageFormatV2.OffsetQueueByteLen, 2));
-
-                        var queueSpan = new ReadOnlySpan<byte>(msgPtr + MessageFormatV2.HeaderSize, queueLen);
-                        if (currentCursor == IntPtr.Zero
-                            || lastQueueLen != queueLen
-                            || (queueLen <= lastQueueBuf.Length && !queueSpan.SequenceEqual(lastQueueBuf[..lastQueueLen])))
+                        // Whole wire frame becomes 1 single LMDB batch record via MDB_RESERVE!
+                        StoreRawBatchChunk(ref currentCursor, frameSpan, msgCount, putFlags, _useAppendData);
+                        _hasBatchRecords = true;
+                    }
+                    else
+                    {
+                        // Sub-chunk large frames cleanly on message boundaries (<= 512 msgs / <= 240 KB)
+                        var pos = 0;
+                        var remainingMsgs = msgCount;
+                        ref var frameRef = ref MemoryMarshal.GetReference(frameSpan);
+                        while (remainingMsgs > 0)
                         {
-                            var dbi = GetCachedDbiFromUtf8(queueSpan);
-                            if (currentCursor == IntPtr.Zero || dbi != currentDbi)
+                            var chunkStart = pos;
+                            var chunkMsgs = 0;
+                            while (remainingMsgs > 0 && chunkMsgs < MaxStorageChunkMessages)
                             {
-                                if (currentCursor != IntPtr.Zero)
-                                {
-                                    Lmdb.mdb_cursor_close(currentCursor);
-                                    currentCursor = IntPtr.Zero;
-                                }
-                                ThrowIfError(Lmdb.mdb_cursor_open(txn, dbi, out currentCursor));
-                                currentDbi = dbi;
+                                var msgLen = BitConverter.IsLittleEndian
+                                    ? Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref frameRef, pos + MessageFormatV2.OffsetTotalLength))
+                                    : System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(frameSpan.Slice(pos, 4));
+                                if (chunkMsgs > 0 && (pos - chunkStart) + msgLen > MaxStorageChunkBytes)
+                                    break;
+                                pos += msgLen;
+                                chunkMsgs++;
+                                remainingMsgs--;
                             }
 
-                            if (queueLen <= lastQueueBuf.Length)
+                            var chunkSpan = frameSpan.Slice(chunkStart, pos - chunkStart);
+                            if (chunkMsgs == 1)
                             {
-                                queueSpan.CopyTo(lastQueueBuf);
-                                lastQueueLen = queueLen;
+                                var msgKey = chunkSpan.Slice(MessageFormatV2.OffsetMessageIdentifier, 16);
+                                var rc = currentCursor.Put(msgKey, chunkSpan, putFlags);
+                                if (rc == MDBResultCode.KeyExist && _useAppendData)
+                                    rc = currentCursor.Put(msgKey, chunkSpan, CursorPutOptions.None);
+                                ThrowIfError(rc);
                             }
                             else
                             {
-                                lastQueueLen = -1;
+                                StoreRawBatchChunk(ref currentCursor, chunkSpan, chunkMsgs, putFlags, _useAppendData);
+                                _hasBatchRecords = true;
                             }
                         }
 
-                        var keyVal = CreateMdbValue(16, msgPtr + MessageFormatV2.OffsetMessageIdentifier);
-                        var dataVal = CreateMdbValue(totalLen, msgPtr);
-                        var rc = Lmdb.mdb_cursor_put(currentCursor, ref keyVal, ref dataVal, putFlags);
-                        if (rc == MDBResultCode.KeyExist && _useAppendData)
-                            rc = Lmdb.mdb_cursor_put(currentCursor, ref keyVal, ref dataVal, CursorPutOptions.None);
-                        ThrowIfError(rc);
-
-                        singlePos += totalLen;
+                        if (pos != frameLength)
+                            throw new FormatException($"Trailing bytes after V2 frame: expected {frameLength}, consumed {pos}");
                     }
 
-                    if (singlePos != frameLength)
-                        throw new FormatException($"Trailing bytes after V2 frame: expected {frameLength}, consumed {singlePos}");
+                    continue;
                 }
+
+                var singlePos = 0;
+                ref var singleBaseRef = ref MemoryMarshal.GetReference(frameSpan);
+                for (var m = 0; m < msgCount; m++)
+                {
+                    var totalLen = BitConverter.IsLittleEndian
+                        ? Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref singleBaseRef, singlePos + MessageFormatV2.OffsetTotalLength))
+                        : System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(frameSpan.Slice(singlePos, 4));
+                    var queueLen = BitConverter.IsLittleEndian
+                        ? Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref singleBaseRef, singlePos + MessageFormatV2.OffsetQueueByteLen))
+                        : System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(frameSpan.Slice(singlePos + MessageFormatV2.OffsetQueueByteLen, 2));
+
+                    var msgSpan = frameSpan.Slice(singlePos, totalLen);
+                    var queueSpan = msgSpan.Slice(MessageFormatV2.HeaderSize, queueLen);
+                    if (currentDb is null
+                        || lastQueueLen != queueLen
+                        || (queueLen <= lastQueueBuf.Length && !queueSpan.SequenceEqual(lastQueueBuf[..lastQueueLen])))
+                    {
+                        var db = GetCachedDatabaseFromUtf8Fast(queueSpan);
+                        if (currentDb is null || !ReferenceEquals(db, currentDb))
+                        {
+                            if (currentDb is not null)
+                                currentCursor.Dispose();
+                            currentCursor = txn.CreateValueCursor(db);
+                            currentDb = db;
+                        }
+
+                        if (queueLen <= lastQueueBuf.Length)
+                        {
+                            queueSpan.CopyTo(lastQueueBuf);
+                            lastQueueLen = queueLen;
+                        }
+                        else
+                        {
+                            lastQueueLen = -1;
+                        }
+                    }
+
+                    var keySpan = msgSpan.Slice(MessageFormatV2.OffsetMessageIdentifier, 16);
+                    var rc = currentCursor.Put(keySpan, msgSpan, putFlags);
+                    if (rc == MDBResultCode.KeyExist && _useAppendData)
+                        rc = currentCursor.Put(keySpan, msgSpan, CursorPutOptions.None);
+                    ThrowIfError(rc);
+
+                    singlePos += totalLen;
+                }
+
+                if (singlePos != frameLength)
+                    throw new FormatException($"Trailing bytes after V2 frame: expected {frameLength}, consumed {singlePos}");
             }
         }
         finally
         {
-            if (currentCursor != IntPtr.Zero)
-                Lmdb.mdb_cursor_close(currentCursor);
+            if (currentDb is not null)
+                currentCursor.Dispose();
         }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe void StoreRawBatchChunkNative(
-        IntPtr cursorHandle,
-        byte* payloadPtr,
-        int payloadBytes,
+    private static void StoreRawBatchChunk(
+        ref LightningValueCursor cursor,
+        scoped ReadOnlySpan<byte> payload,
         int messageCount,
-        CursorPutOptions reserveFlags,
+        CursorPutOptions reserveOptions,
         bool useAppendData)
     {
         // Use a fresh monotonic COMB key per incoming chunk rather than msg[0].MessageIdentifier.
         // At-least-once crash redelivery can re-send msg[0] bundled with different trailing messages;
         // a unique chunk key guarantees redeliveries never overwrite an existing chunk or get wiped out
         // by an in-flight consumer DeleteIncomingByStorageKeysFast referencing the older chunk.
-        var totalRecordSize = MessageFormatV2.BatchRecordHeaderSize + payloadBytes;
+        var totalRecordSize = MessageFormatV2.BatchRecordHeaderSize + payload.Length;
         var chunkKey = MessageId.GenerateGuidComb();
-        var dataVal = CreateMdbValue(totalRecordSize, null);
-        MDBResultCode rc;
+        Span<byte> keyBuf = stackalloc byte[16];
+        ReadOnlySpan<byte> keyBytes = BitConverter.IsLittleEndian
+            ? MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref chunkKey, 1))
+            : WriteGuidToSpan(chunkKey, keyBuf);
 
-        if (BitConverter.IsLittleEndian)
-        {
-            var keyVal = CreateMdbValue(16, (byte*)&chunkKey);
-            rc = Lmdb.mdb_cursor_put(cursorHandle, ref keyVal, ref dataVal, reserveFlags);
-            if (rc == MDBResultCode.KeyExist && useAppendData)
-            {
-                dataVal = CreateMdbValue(totalRecordSize, null);
-                rc = Lmdb.mdb_cursor_put(cursorHandle, ref keyVal, ref dataVal, CursorPutOptions.ReserveSpace);
-            }
-        }
-        else
-        {
-            Span<byte> keyBytes = stackalloc byte[16];
-            chunkKey.TryWriteBytes(keyBytes);
-            fixed (byte* keyPtr = keyBytes)
-            {
-                var keyVal = CreateMdbValue(16, keyPtr);
-                rc = Lmdb.mdb_cursor_put(cursorHandle, ref keyVal, ref dataVal, reserveFlags);
-                if (rc == MDBResultCode.KeyExist && useAppendData)
-                {
-                    dataVal = CreateMdbValue(totalRecordSize, null);
-                    rc = Lmdb.mdb_cursor_put(cursorHandle, ref keyVal, ref dataVal, CursorPutOptions.ReserveSpace);
-                }
-            }
-        }
+        var rc = cursor.Reserve(keyBytes, totalRecordSize, out var reserved, reserveOptions);
+        if (rc == MDBResultCode.KeyExist && useAppendData)
+            rc = cursor.Reserve(keyBytes, totalRecordSize, out reserved, CursorPutOptions.None);
         ThrowIfError(rc);
 
-        var reserved = dataVal.AsWritableSpan();
-        MessageFormatV2.WriteBatchRecordHeader(reserved, messageCount, payloadBytes);
-        Unsafe.CopyBlockUnaligned(
-            ref Unsafe.Add(ref MemoryMarshal.GetReference(reserved), MessageFormatV2.BatchRecordHeaderSize),
-            ref *payloadPtr,
-            (uint)payloadBytes);
+        MessageFormatV2.WriteBatchRecordHeader(reserved, messageCount, payload.Length);
+        payload.CopyTo(reserved.Slice(MessageFormatV2.BatchRecordHeaderSize));
     }
 
     /// <summary>
@@ -1506,80 +1368,59 @@ public class LmdbMessageStore : IMessageStore
     /// write transaction on the calling thread. Used lazily only when a consumer requests a batch size
     /// smaller than a stored chunk (e.g. Receive() or small ReceiveBatch).
     /// </summary>
-    private unsafe void SplitChunkIntoIndividualMessages(uint dbi, ReadOnlySpan<byte> chunkKey16)
+    private void SplitChunkIntoIndividualMessages(LightningDatabase db, ReadOnlySpan<byte> chunkKey16)
     {
         EnterWrite();
         try
         {
             BumpWriteGeneration();
-            ThrowIfError(Lmdb.mdb_txn_begin(_envHandle, IntPtr.Zero, TransactionBeginFlags.None, out var txn));
-            var txnFinalized = false;
-            var cursor = IntPtr.Zero;
+            using var txn = _environment.BeginTransaction();
             byte[]? copyBuf = null;
             try
             {
-                ThrowIfError(Lmdb.mdb_cursor_open(txn, dbi, out cursor));
-                MDBValue keyVal;
-                MDBValue dataVal = default;
-                fixed (byte* keyPtr = chunkKey16)
+                using (var cursor = txn.CreateValueCursor(db))
                 {
-                    keyVal = CreateMdbValue(16, keyPtr);
-                    if (Lmdb.mdb_cursor_get(cursor, ref keyVal, ref dataVal, CursorOperation.Set) != MDBResultCode.Success)
+                    if (cursor.Set(chunkKey16) != MDBResultCode.Success)
                     {
-                        Lmdb.mdb_cursor_close(cursor);
-                        cursor = IntPtr.Zero;
-                        txnFinalized = true;
-                        ThrowIfError(Lmdb.mdb_txn_commit(txn));
+                        ThrowIfError(txn.Commit());
                         return;
                     }
-                }
 
-                var span = dataVal.AsSpan();
-                if (!MessageFormatV2.IsBatchRecord(span))
-                {
-                    Lmdb.mdb_cursor_close(cursor);
-                    cursor = IntPtr.Zero;
-                    txnFinalized = true;
-                    ThrowIfError(Lmdb.mdb_txn_commit(txn));
-                    return;
-                }
+                    var span = cursor.CurrentValue;
+                    if (!MessageFormatV2.IsBatchRecord(span))
+                    {
+                        ThrowIfError(txn.Commit());
+                        return;
+                    }
 
-                MessageFormatV2.ReadBatchRecordHeader(span, out var msgCount, out var payloadBytes);
-                copyBuf = System.Buffers.ArrayPool<byte>.Shared.Rent(payloadBytes);
-                span.Slice(MessageFormatV2.BatchRecordHeaderSize, payloadBytes).CopyTo(copyBuf);
+                    MessageFormatV2.ReadBatchRecordHeader(span, out var msgCount, out var payloadBytes);
+                    copyBuf = System.Buffers.ArrayPool<byte>.Shared.Rent(payloadBytes);
+                    span.Slice(MessageFormatV2.BatchRecordHeaderSize, payloadBytes).CopyTo(copyBuf);
 
-                // Delete the chunk record first, then insert each individual V2 message
-                ThrowIfError(Lmdb.mdb_cursor_del(cursor, CursorDeleteOption.None));
+                    // Delete the chunk record first, then insert each individual V2 message
+                    ThrowIfError(cursor.Delete());
 
-                fixed (byte* basePtr = copyBuf)
-                {
+                    var copySpan = copyBuf.AsSpan(0, payloadBytes);
+                    ref var copyRef = ref MemoryMarshal.GetReference(copySpan);
                     var pos = 0;
                     for (var i = 0; i < msgCount; i++)
                     {
-                        var msgPtr = basePtr + pos;
                         var totalLen = BitConverter.IsLittleEndian
-                            ? Unsafe.ReadUnaligned<int>(msgPtr + MessageFormatV2.OffsetTotalLength)
-                            : System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(new ReadOnlySpan<byte>(msgPtr, 4));
-                        var msgKey = CreateMdbValue(16, msgPtr + MessageFormatV2.OffsetMessageIdentifier);
-                        var msgData = CreateMdbValue(totalLen, msgPtr);
-                        ThrowIfError(Lmdb.mdb_cursor_put(cursor, ref msgKey, ref msgData, CursorPutOptions.None));
+                            ? Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref copyRef, pos + MessageFormatV2.OffsetTotalLength))
+                            : System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(copySpan.Slice(pos, 4));
+                        var msgSpan = copySpan.Slice(pos, totalLen);
+                        var msgKey = msgSpan.Slice(MessageFormatV2.OffsetMessageIdentifier, 16);
+                        ThrowIfError(cursor.Put(msgKey, msgSpan, CursorPutOptions.None));
                         pos += totalLen;
                     }
                 }
 
-                Lmdb.mdb_cursor_close(cursor);
-                cursor = IntPtr.Zero;
-                txnFinalized = true;
-                ThrowIfError(Lmdb.mdb_txn_commit(txn));
+                ThrowIfError(txn.Commit());
             }
             finally
             {
                 if (copyBuf is not null)
                     System.Buffers.ArrayPool<byte>.Shared.Return(copyBuf);
-                if (cursor != IntPtr.Zero)
-                    Lmdb.mdb_cursor_close(cursor);
-                if (!txnFinalized)
-                    Lmdb.mdb_txn_abort(txn);
             }
         }
         finally
@@ -1593,91 +1434,71 @@ public class LmdbMessageStore : IMessageStore
     /// safely preserving sibling messages if the message lives inside a V2 batch chunk record
     /// (whether it is the chunk's first key or an interior message).
     /// </summary>
-    private static unsafe bool DeleteIndividualMessageNative(
-        IntPtr txn,
-        uint dbi,
+    private static bool DeleteIndividualMessage(
+        LightningTransaction txn,
+        LightningDatabase db,
         ReadOnlySpan<byte> targetId16,
         bool checkBatchRecords)
     {
         if (!checkBatchRecords)
         {
-            fixed (byte* idPtr = targetId16)
-            {
-                var keyVal = CreateMdbValue(16, idPtr);
-                var delRc = Lmdb.mdb_del(txn, dbi, ref keyVal, IntPtr.Zero);
-                if (delRc == MDBResultCode.Success)
-                    return true;
-                if (delRc == MDBResultCode.NotFound)
-                    return false;
-                throw new StorageException("Error with LightningDB delete operation", delRc);
-            }
+            var delRc = txn.Delete(db, targetId16);
+            if (delRc == MDBResultCode.Success)
+                return true;
+            if (delRc == MDBResultCode.NotFound)
+                return false;
+            throw new StorageException("Error with LightningDB delete operation", delRc);
         }
 
-        var cursor = IntPtr.Zero;
+        var cursor = txn.CreateValueCursor(db);
         try
         {
-            ThrowIfError(Lmdb.mdb_cursor_open(txn, dbi, out cursor));
-            MDBValue keyVal;
-            MDBValue dataVal = default;
-            MDBResultCode rc;
-
-            fixed (byte* idPtr = targetId16)
-            {
-                keyVal = CreateMdbValue(16, idPtr);
-                rc = Lmdb.mdb_cursor_get(cursor, ref keyVal, ref dataVal, CursorOperation.Set);
-            }
-
+            var rc = cursor.Set(targetId16);
             if (rc == MDBResultCode.Success)
             {
-                var span = dataVal.AsSpan();
+                var span = cursor.CurrentValue;
                 if (!MessageFormatV2.IsBatchRecord(span))
                 {
-                    ThrowIfError(Lmdb.mdb_cursor_del(cursor, CursorDeleteOption.None));
+                    ThrowIfError(cursor.Delete());
                     return true;
                 }
 
                 // Target is the first message (key) of a batch chunk: unpack siblings and drop target
-                return TryUnpackChunkExcludingTargetNative(cursor, span, targetId16);
+                return TryUnpackChunkExcludingTarget(ref cursor, span, targetId16);
             }
 
             if (rc != MDBResultCode.NotFound)
                 throw new StorageException("Error with LightningDB delete operation", rc);
 
             // Fast path for monotonic keys: check immediate preceding record (or Last if target > max key)
-            fixed (byte* idPtr = targetId16)
-            {
-                keyVal = CreateMdbValue(16, idPtr);
-                rc = Lmdb.mdb_cursor_get(cursor, ref keyVal, ref dataVal, CursorOperation.SetRange);
-            }
-
+            rc = cursor.SetRange(targetId16);
             if (rc == MDBResultCode.Success)
-                rc = Lmdb.mdb_cursor_get(cursor, ref keyVal, ref dataVal, CursorOperation.Previous);
+                rc = cursor.Previous();
             else if (rc == MDBResultCode.NotFound)
-                rc = Lmdb.mdb_cursor_get(cursor, ref keyVal, ref dataVal, CursorOperation.Last);
+                rc = cursor.Last();
 
             if (rc == MDBResultCode.Success)
             {
-                var span = dataVal.AsSpan();
-                if (MessageFormatV2.IsBatchRecord(span) && TryUnpackChunkExcludingTargetNative(cursor, span, targetId16))
+                var span = cursor.CurrentValue;
+                if (MessageFormatV2.IsBatchRecord(span) && TryUnpackChunkExcludingTarget(ref cursor, span, targetId16))
                     return true;
             }
 
             // Fallback scan over any batch records (handles non-monotonic Guid.NewGuid() or interleaved multi-producer chunks)
-            rc = Lmdb.mdb_cursor_get(cursor, ref keyVal, ref dataVal, CursorOperation.First);
+            rc = cursor.First();
             while (rc == MDBResultCode.Success)
             {
-                var span = dataVal.AsSpan();
-                if (MessageFormatV2.IsBatchRecord(span) && TryUnpackChunkExcludingTargetNative(cursor, span, targetId16))
+                var span = cursor.CurrentValue;
+                if (MessageFormatV2.IsBatchRecord(span) && TryUnpackChunkExcludingTarget(ref cursor, span, targetId16))
                     return true;
-                rc = Lmdb.mdb_cursor_get(cursor, ref keyVal, ref dataVal, CursorOperation.Next);
+                rc = cursor.Next();
             }
 
             return false;
         }
         finally
         {
-            if (cursor != IntPtr.Zero)
-                Lmdb.mdb_cursor_close(cursor);
+            cursor.Dispose();
         }
     }
 
@@ -1686,76 +1507,65 @@ public class LmdbMessageStore : IMessageStore
     /// transaction and unpacks all of its messages into individual records (without deleting the target).
     /// Used by FailedToSend so per-message retry/expiry updates work transparently on chunked records.
     /// </summary>
-    private static unsafe bool TrySplitContainingBatchRecordNative(IntPtr txn, uint dbi, ReadOnlySpan<byte> targetId16)
+    private static bool TrySplitContainingBatchRecord(LightningTransaction txn, LightningDatabase db, ReadOnlySpan<byte> targetId16)
     {
-        var cursor = IntPtr.Zero;
+        var cursor = txn.CreateValueCursor(db);
         try
         {
-            ThrowIfError(Lmdb.mdb_cursor_open(txn, dbi, out cursor));
-            MDBValue keyVal;
-            MDBValue dataVal = default;
-            MDBResultCode rc;
-
-            fixed (byte* idPtr = targetId16)
-            {
-                keyVal = CreateMdbValue(16, idPtr);
-                rc = Lmdb.mdb_cursor_get(cursor, ref keyVal, ref dataVal, CursorOperation.SetRange);
-            }
-
+            var rc = cursor.SetRange(targetId16);
             if (rc == MDBResultCode.Success)
             {
-                var span = dataVal.AsSpan();
-                if (keyVal.AsSpan().SequenceEqual(targetId16)
+                var span = cursor.CurrentValue;
+                if (cursor.CurrentKey.SequenceEqual(targetId16)
                     && MessageFormatV2.IsBatchRecord(span)
-                    && TryUnpackChunkExcludingTargetNative(cursor, span, ReadOnlySpan<byte>.Empty, requiredId16: targetId16))
+                    && TryUnpackChunkExcludingTarget(ref cursor, span, ReadOnlySpan<byte>.Empty, requiredId16: targetId16))
                 {
                     return true;
                 }
 
-                rc = Lmdb.mdb_cursor_get(cursor, ref keyVal, ref dataVal, CursorOperation.Previous);
+                rc = cursor.Previous();
             }
             else if (rc == MDBResultCode.NotFound)
             {
-                rc = Lmdb.mdb_cursor_get(cursor, ref keyVal, ref dataVal, CursorOperation.Last);
+                rc = cursor.Last();
             }
 
             if (rc == MDBResultCode.Success)
             {
-                var span = dataVal.AsSpan();
+                var span = cursor.CurrentValue;
                 if (MessageFormatV2.IsBatchRecord(span)
-                    && TryUnpackChunkExcludingTargetNative(cursor, span, ReadOnlySpan<byte>.Empty, requiredId16: targetId16))
+                    && TryUnpackChunkExcludingTarget(ref cursor, span, ReadOnlySpan<byte>.Empty, requiredId16: targetId16))
                 {
                     return true;
                 }
             }
 
             // Fallback scan over any remaining batch records
-            rc = Lmdb.mdb_cursor_get(cursor, ref keyVal, ref dataVal, CursorOperation.First);
+            rc = cursor.First();
             while (rc == MDBResultCode.Success)
             {
-                var span = dataVal.AsSpan();
+                var span = cursor.CurrentValue;
                 if (MessageFormatV2.IsBatchRecord(span)
-                    && TryUnpackChunkExcludingTargetNative(cursor, span, ReadOnlySpan<byte>.Empty, requiredId16: targetId16))
+                    && TryUnpackChunkExcludingTarget(ref cursor, span, ReadOnlySpan<byte>.Empty, requiredId16: targetId16))
                 {
                     return true;
                 }
-                rc = Lmdb.mdb_cursor_get(cursor, ref keyVal, ref dataVal, CursorOperation.Next);
+                rc = cursor.Next();
             }
 
             return false;
         }
         finally
         {
-            if (cursor != IntPtr.Zero)
-                Lmdb.mdb_cursor_close(cursor);
+            cursor.Dispose();
         }
     }
 
-    private static unsafe bool TryUnpackChunkExcludingTargetNative(
-        IntPtr cursor,
-        ReadOnlySpan<byte> chunkSpan,
-        ReadOnlySpan<byte> excludeId16,
-        ReadOnlySpan<byte> requiredId16 = default)
+    private static bool TryUnpackChunkExcludingTarget(
+        ref LightningValueCursor cursor,
+        scoped ReadOnlySpan<byte> chunkSpan,
+        scoped ReadOnlySpan<byte> excludeId16,
+        scoped ReadOnlySpan<byte> requiredId16 = default)
     {
         var checkId = requiredId16.Length == 16 ? requiredId16 : excludeId16;
         MessageFormatV2.ReadBatchRecordHeader(chunkSpan, out var msgCount, out var payloadBytes);
@@ -1785,26 +1595,23 @@ public class LmdbMessageStore : IMessageStore
             payload.CopyTo(copyBuf);
 
             // Delete the batch record and re-insert each individual message (excluding excludeId16 if provided)
-            ThrowIfError(Lmdb.mdb_cursor_del(cursor, CursorDeleteOption.None));
+            ThrowIfError(cursor.Delete());
 
-            fixed (byte* basePtr = copyBuf)
+            var copySpan = copyBuf.AsSpan(0, payloadBytes);
+            ref var copyRef = ref MemoryMarshal.GetReference(copySpan);
+            var pos = 0;
+            for (var i = 0; i < msgCount; i++)
             {
-                var pos = 0;
-                for (var i = 0; i < msgCount; i++)
+                var totalLen = BitConverter.IsLittleEndian
+                    ? Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref copyRef, pos + MessageFormatV2.OffsetTotalLength))
+                    : System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(copySpan.Slice(pos, 4));
+                var msgSpan = copySpan.Slice(pos, totalLen);
+                var idSpan = msgSpan.Slice(MessageFormatV2.OffsetMessageIdentifier, 16);
+                if (excludeId16.IsEmpty || !idSpan.SequenceEqual(excludeId16))
                 {
-                    var msgPtr = basePtr + pos;
-                    var totalLen = BitConverter.IsLittleEndian
-                        ? Unsafe.ReadUnaligned<int>(msgPtr + MessageFormatV2.OffsetTotalLength)
-                        : System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(new ReadOnlySpan<byte>(msgPtr, 4));
-                    var idSpan = new ReadOnlySpan<byte>(msgPtr + MessageFormatV2.OffsetMessageIdentifier, 16);
-                    if (excludeId16.IsEmpty || !idSpan.SequenceEqual(excludeId16))
-                    {
-                        var msgKey = CreateMdbValue(16, msgPtr + MessageFormatV2.OffsetMessageIdentifier);
-                        var msgData = CreateMdbValue(totalLen, msgPtr);
-                        ThrowIfError(Lmdb.mdb_cursor_put(cursor, ref msgKey, ref msgData, CursorPutOptions.None));
-                    }
-                    pos += totalLen;
+                    ThrowIfError(cursor.Put(idSpan, msgSpan, CursorPutOptions.None));
                 }
+                pos += totalLen;
             }
 
             return true;
@@ -1818,9 +1625,9 @@ public class LmdbMessageStore : IMessageStore
     /// <summary>
     /// Zero-copy storage from array with offset and length.
     /// Optimized to avoid string allocation when all messages go to same queue.
-    /// Uses native LMDB cursor + AppendData optimization when configured in LmdbStorageOptions.
+    /// Uses stack-allocated LightningValueCursor + AppendData optimization when configured in LmdbStorageOptions.
     /// </summary>
-    public unsafe void StoreRawIncoming(RawMessageInfo[] messages, int count)
+    public void StoreRawIncoming(RawMessageInfo[] messages, int count)
     {
         CheckDisposed();
         if (count == 0) return;
@@ -1829,10 +1636,9 @@ public class LmdbMessageStore : IMessageStore
         try
         {
             BumpWriteGeneration();
-            ThrowIfError(Lmdb.mdb_txn_begin(_envHandle, IntPtr.Zero, TransactionBeginFlags.None, out var txn));
-            var txnFinalized = false;
-            var currentCursor = IntPtr.Zero;
-            uint currentDbi = 0;
+            using var txn = _environment.BeginTransaction();
+            LightningValueCursor currentCursor = default;
+            LightningDatabase? currentDb = null;
 
             try
             {
@@ -1846,47 +1652,41 @@ public class LmdbMessageStore : IMessageStore
 
                 if (allSameQueue)
                 {
-                    currentDbi = GetCachedDbiFromUtf8(firstQueueBytes);
-                    ThrowIfError(Lmdb.mdb_cursor_open(txn, currentDbi, out currentCursor));
+                    currentDb = GetCachedDatabaseFromUtf8Fast(firstQueueBytes);
+                    currentCursor = txn.CreateValueCursor(currentDb);
                     for (var i = 0; i < count; i++)
                     {
-                        ThrowIfError(PutNativeCursor(currentCursor, messages[i].MessageId.Span, messages[i].FullMessage.Span, _useAppendData));
+                        ThrowIfError(PutCursor(ref currentCursor, messages[i].MessageId.Span, messages[i].FullMessage.Span, _useAppendData));
                     }
                 }
                 else
                 {
                     for (var i = 0; i < count; i++)
                     {
-                        var dbi = GetCachedDbiFromUtf8(messages[i].QueueNameBytes.Span);
-                        if (currentCursor == IntPtr.Zero || dbi != currentDbi)
+                        var db = GetCachedDatabaseFromUtf8Fast(messages[i].QueueNameBytes.Span);
+                        if (currentDb is null || !ReferenceEquals(db, currentDb))
                         {
-                            if (currentCursor != IntPtr.Zero)
-                            {
-                                Lmdb.mdb_cursor_close(currentCursor);
-                                currentCursor = IntPtr.Zero;
-                            }
-                            ThrowIfError(Lmdb.mdb_cursor_open(txn, dbi, out currentCursor));
-                            currentDbi = dbi;
+                            if (currentDb is not null)
+                                currentCursor.Dispose();
+                            currentCursor = txn.CreateValueCursor(db);
+                            currentDb = db;
                         }
-                        ThrowIfError(PutNativeCursor(currentCursor, messages[i].MessageId.Span, messages[i].FullMessage.Span, _useAppendData));
+                        ThrowIfError(PutCursor(ref currentCursor, messages[i].MessageId.Span, messages[i].FullMessage.Span, _useAppendData));
                     }
                 }
 
-                if (currentCursor != IntPtr.Zero)
+                if (currentDb is not null)
                 {
-                    Lmdb.mdb_cursor_close(currentCursor);
-                    currentCursor = IntPtr.Zero;
+                    currentCursor.Dispose();
+                    currentDb = null;
                 }
 
-                txnFinalized = true;
-                ThrowIfError(Lmdb.mdb_txn_commit(txn));
+                ThrowIfError(txn.Commit());
             }
             finally
             {
-                if (currentCursor != IntPtr.Zero)
-                    Lmdb.mdb_cursor_close(currentCursor);
-                if (!txnFinalized)
-                    Lmdb.mdb_txn_abort(txn);
+                if (currentDb is not null)
+                    currentCursor.Dispose();
             }
         }
         finally
@@ -2025,7 +1825,7 @@ public class LmdbMessageStore : IMessageStore
         if (keyCount <= 0)
             return;
 
-        var dbi = GetDatabaseHandle(GetCachedDatabase(queueName));
+        var db = GetCachedDatabase(queueName);
         if (!Volatile.Read(ref _writeBatchScheduled) && TryEnterWrite())
         {
             try
@@ -2036,19 +1836,9 @@ public class LmdbMessageStore : IMessageStore
 
                 BumpWriteGeneration();
 
-                ThrowIfError(Lmdb.mdb_txn_begin(_envHandle, IntPtr.Zero, TransactionBeginFlags.None, out var txn));
-                var txnFinalized = false;
-                try
-                {
-                    ExecuteDeleteIncomingByStorageKeysInTxn(txn, dbi, flatStorageKeys, keyCount, canTryTruncate);
-                    txnFinalized = true;
-                    ThrowIfError(Lmdb.mdb_txn_commit(txn));
-                }
-                finally
-                {
-                    if (!txnFinalized)
-                        Lmdb.mdb_txn_abort(txn);
-                }
+                using var txn = _environment.BeginTransaction();
+                ExecuteDeleteIncomingByStorageKeysInTxn(txn, db, flatStorageKeys, keyCount, canTryTruncate);
+                ThrowIfError(txn.Commit());
             }
             finally
             {
@@ -2062,7 +1852,7 @@ public class LmdbMessageStore : IMessageStore
             EnqueueOrLeadCoalescedWrite(new PendingWriteOp
             {
                 Kind = PendingWriteKind.DeleteIncomingByStorageKeys,
-                Dbi = dbi,
+                Database = db,
                 Ptr = (nint)keysPtr,
                 Count = keyCount,
                 ExpectedGen = expectedWriteGeneration
@@ -2070,71 +1860,59 @@ public class LmdbMessageStore : IMessageStore
         }
     }
 
-    private static unsafe void ExecuteDeleteIncomingByStorageKeysInTxn(
-        IntPtr txn,
-        uint dbi,
+    private static void ExecuteDeleteIncomingByStorageKeysInTxn(
+        LightningTransaction txn,
+        LightningDatabase db,
         ReadOnlySpan<byte> flatStorageKeys,
         int keyCount,
         bool canTryTruncate)
     {
         if (keyCount == 1)
         {
-            // Single chunk key (representing up to 512 messages!): direct mdb_del without cursor open/close!
-            fixed (byte* keyPtr = flatStorageKeys)
-            {
-                var kv = CreateMdbValue(16, keyPtr);
-                var rc = Lmdb.mdb_del(txn, dbi, ref kv, IntPtr.Zero);
-                if (rc != MDBResultCode.Success && rc != MDBResultCode.NotFound)
-                    throw new StorageException("Error with LightningDB delete operation", rc);
-            }
+            // Single chunk key (representing up to 512 messages!): direct delete without cursor open/close!
+            var rc = txn.Delete(db, flatStorageKeys.Slice(0, 16));
+            if (rc != MDBResultCode.Success && rc != MDBResultCode.NotFound)
+                throw new StorageException("Error with LightningDB delete operation", rc);
             return;
         }
 
-        var cursor = IntPtr.Zero;
+        var cursor = txn.CreateValueCursor(db);
+        var cursorOpen = true;
         try
         {
-            if (canTryTruncate
-                && Lmdb.mdb_stat(txn, dbi, out var stat) == MDBResultCode.Success
-                && (long)stat.ms_entries == keyCount)
+            if (canTryTruncate && txn.GetEntriesCount(db) == keyCount)
             {
-                ThrowIfError(Lmdb.mdb_cursor_open(txn, dbi, out cursor));
-                MDBValue k = default;
-                MDBValue v = default;
-                if (Lmdb.mdb_cursor_get(cursor, ref k, ref v, CursorOperation.First) == MDBResultCode.Success
-                    && k.AsSpan().SequenceEqual(flatStorageKeys.Slice(0, 16))
-                    && Lmdb.mdb_cursor_get(cursor, ref k, ref v, CursorOperation.Last) == MDBResultCode.Success
-                    && k.AsSpan().SequenceEqual(flatStorageKeys.Slice((keyCount - 1) * 16, 16)))
+                if (cursor.First() == MDBResultCode.Success
+                    && cursor.CurrentKey.SequenceEqual(flatStorageKeys.Slice(0, 16))
+                    && cursor.Last() == MDBResultCode.Success
+                    && cursor.CurrentKey.SequenceEqual(flatStorageKeys.Slice((keyCount - 1) * 16, 16)))
                 {
-                    Lmdb.mdb_cursor_close(cursor);
-                    cursor = IntPtr.Zero;
-                    ThrowIfError(Lmdb.mdb_drop(txn, dbi, false));
+                    cursor.Dispose();
+                    cursorOpen = false;
+                    ThrowIfError(txn.TruncateDatabase(db));
                     return;
                 }
-            }
-            else
-            {
-                ThrowIfError(Lmdb.mdb_cursor_open(txn, dbi, out cursor));
             }
 
             for (var i = 0; i < keyCount; i++)
             {
-                DeleteKeyWithNativePinnedCursor(cursor, flatStorageKeys.Slice(i * 16, 16), i == 0);
+                DeleteKeyWithPinnedCursor(ref cursor, flatStorageKeys.Slice(i * 16, 16), i == 0);
             }
         }
         finally
         {
-            if (cursor != IntPtr.Zero)
-                Lmdb.mdb_cursor_close(cursor);
+            if (cursorOpen)
+                cursor.Dispose();
         }
     }
 
-    internal unsafe void DeleteIncomingByQueueFast(string queueName, ReadOnlySpan<Message> messages, long expectedWriteGeneration)
+    internal void DeleteIncomingByQueueFast(string queueName, ReadOnlySpan<Message> messages, long expectedWriteGeneration)
     {
         CheckDisposed();
         if (messages.IsEmpty)
             return;
 
-        var dbi = GetDatabaseHandle(GetCachedDatabase(queueName));
+        var db = GetCachedDatabase(queueName);
         EnterWrite();
         try
         {
@@ -2144,39 +1922,29 @@ public class LmdbMessageStore : IMessageStore
 
             BumpWriteGeneration();
 
-            ThrowIfError(Lmdb.mdb_txn_begin(_envHandle, IntPtr.Zero, TransactionBeginFlags.None, out var txn));
-            var txnFinalized = false;
-            var cursor = IntPtr.Zero;
+            using var txn = _environment.BeginTransaction();
+            var cursor = txn.CreateValueCursor(db);
+            var cursorOpen = true;
             try
             {
-                if (canTryTruncate
-                    && Lmdb.mdb_stat(txn, dbi, out var stat) == MDBResultCode.Success
-                    && (long)stat.ms_entries == messages.Length)
+                if (canTryTruncate && txn.GetEntriesCount(db) == messages.Length)
                 {
-                    ThrowIfError(Lmdb.mdb_cursor_open(txn, dbi, out cursor));
-                    MDBValue k = default;
-                    MDBValue v = default;
                     Span<byte> firstId = stackalloc byte[16];
                     Span<byte> lastId = stackalloc byte[16];
                     messages[0].Id.MessageIdentifier.TryWriteBytes(firstId);
                     messages[^1].Id.MessageIdentifier.TryWriteBytes(lastId);
 
-                    if (Lmdb.mdb_cursor_get(cursor, ref k, ref v, CursorOperation.First) == MDBResultCode.Success
-                        && k.AsSpan().SequenceEqual(firstId)
-                        && Lmdb.mdb_cursor_get(cursor, ref k, ref v, CursorOperation.Last) == MDBResultCode.Success
-                        && k.AsSpan().SequenceEqual(lastId))
+                    if (cursor.First() == MDBResultCode.Success
+                        && cursor.CurrentKey.SequenceEqual(firstId)
+                        && cursor.Last() == MDBResultCode.Success
+                        && cursor.CurrentKey.SequenceEqual(lastId))
                     {
-                        Lmdb.mdb_cursor_close(cursor);
-                        cursor = IntPtr.Zero;
-                        ThrowIfError(Lmdb.mdb_drop(txn, dbi, false));
-                        txnFinalized = true;
-                        ThrowIfError(Lmdb.mdb_txn_commit(txn));
+                        cursor.Dispose();
+                        cursorOpen = false;
+                        ThrowIfError(txn.TruncateDatabase(db));
+                        ThrowIfError(txn.Commit());
                         return;
                     }
-                }
-                else
-                {
-                    ThrowIfError(Lmdb.mdb_cursor_open(txn, dbi, out cursor));
                 }
 
                 Span<byte> id = stackalloc byte[16];
@@ -2184,29 +1952,30 @@ public class LmdbMessageStore : IMessageStore
                 {
                     var guid = messages[i].Id.MessageIdentifier;
                     ReadOnlySpan<byte> idSpan = BitConverter.IsLittleEndian
-                        ? new ReadOnlySpan<byte>(&guid, 16)
+                        ? MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref guid, 1))
                         : WriteGuidToSpan(guid, id);
 
-                    if (!TryDeleteKeyWithNativePinnedCursor(cursor, idSpan, i == 0, rejectBatchRecords: _v2Serializer is not null) && _v2Serializer is not null)
+                    if (!TryDeleteKeyWithPinnedCursor(ref cursor, idSpan, i == 0, rejectBatchRecords: _v2Serializer is not null) && _v2Serializer is not null)
                     {
-                        Lmdb.mdb_cursor_close(cursor);
-                        cursor = IntPtr.Zero;
-                        DeleteIndividualMessageNative(txn, dbi, idSpan, checkBatchRecords: true);
-                        ThrowIfError(Lmdb.mdb_cursor_open(txn, dbi, out cursor));
+                        cursor.Dispose();
+                        cursorOpen = false;
+                        DeleteIndividualMessage(txn, db, idSpan, checkBatchRecords: true);
+                        cursor = txn.CreateValueCursor(db);
+                        cursorOpen = true;
                     }
                 }
 
-                Lmdb.mdb_cursor_close(cursor);
-                cursor = IntPtr.Zero;
-                txnFinalized = true;
-                ThrowIfError(Lmdb.mdb_txn_commit(txn));
+                if (cursorOpen)
+                {
+                    cursor.Dispose();
+                    cursorOpen = false;
+                }
+                ThrowIfError(txn.Commit());
             }
             finally
             {
-                if (cursor != IntPtr.Zero)
-                    Lmdb.mdb_cursor_close(cursor);
-                if (!txnFinalized)
-                    Lmdb.mdb_txn_abort(txn);
+                if (cursorOpen)
+                    cursor.Dispose();
             }
         }
         finally
@@ -2222,43 +1991,36 @@ public class LmdbMessageStore : IMessageStore
         return buffer;
     }
 
-    private static unsafe bool TryDeleteKeyWithNativePinnedCursor(
-        IntPtr cursorHandle,
-        ReadOnlySpan<byte> id,
+    private static bool TryDeleteKeyWithPinnedCursor(
+        ref LightningValueCursor cursor,
+        scoped ReadOnlySpan<byte> id,
         bool isFirst,
         bool rejectBatchRecords = false)
     {
-        MDBValue keyVal = default;
-        MDBValue dataVal = default;
         if (!isFirst)
         {
-            if (Lmdb.mdb_cursor_get(cursorHandle, ref keyVal, ref dataVal, CursorOperation.GetCurrent) == MDBResultCode.Success
-                && keyVal.AsSpan().SequenceEqual(id))
+            if (cursor.GetCurrent() == MDBResultCode.Success && cursor.CurrentKey.SequenceEqual(id))
             {
-                if (rejectBatchRecords && MessageFormatV2.IsBatchRecord(dataVal.AsSpan()))
+                if (rejectBatchRecords && MessageFormatV2.IsBatchRecord(cursor.CurrentValue))
                     return false;
-                ThrowIfError(Lmdb.mdb_cursor_del(cursorHandle, CursorDeleteOption.None));
+                ThrowIfError(cursor.Delete());
                 return true;
             }
         }
 
-        fixed (byte* keyPtr = id)
+        var rc = cursor.Set(id);
+        if (rc == MDBResultCode.Success)
         {
-            keyVal = CreateMdbValue(id.Length, keyPtr);
-            var rc = Lmdb.mdb_cursor_get(cursorHandle, ref keyVal, ref dataVal, CursorOperation.Set);
-            if (rc == MDBResultCode.Success)
-            {
-                if (rejectBatchRecords && MessageFormatV2.IsBatchRecord(dataVal.AsSpan()))
-                    return false;
-                ThrowIfError(Lmdb.mdb_cursor_del(cursorHandle, CursorDeleteOption.None));
-                return true;
-            }
-            if (rc != MDBResultCode.NotFound)
-            {
-                throw new StorageException("Error with LightningDB delete operation", rc);
-            }
-            return false;
+            if (rejectBatchRecords && MessageFormatV2.IsBatchRecord(cursor.CurrentValue))
+                return false;
+            ThrowIfError(cursor.Delete());
+            return true;
         }
+        if (rc != MDBResultCode.NotFound)
+        {
+            throw new StorageException("Error with LightningDB delete operation", rc);
+        }
+        return false;
     }
 
     private LightningDatabase GetCachedDatabase(string queueName)
@@ -2360,13 +2122,13 @@ public class LmdbMessageStore : IMessageStore
         try
         {
             BumpOutgoingWriteGeneration();
-            var db = GetCachedDatabase(OutgoingQueue);
+            var db = _outgoingDb;
             using var tx = _environment.BeginTransaction();
             foreach (var messageId in messageIds)
             {
                 if (_v2Serializer is not null)
                 {
-                    DeleteIndividualMessageNative(GetTransactionHandle(tx), GetDatabaseHandle(db), messageId.Span, checkBatchRecords: true);
+                    DeleteIndividualMessage(tx, db, messageId.Span, checkBatchRecords: true);
                 }
                 else
                 {
@@ -2402,19 +2164,9 @@ public class LmdbMessageStore : IMessageStore
 
                 BumpOutgoingWriteGeneration();
 
-                ThrowIfError(Lmdb.mdb_txn_begin(_envHandle, IntPtr.Zero, TransactionBeginFlags.None, out var txn));
-                var txnFinalized = false;
-                try
-                {
-                    ExecuteSuccessfullySentByFlatIdsInTxn(txn, flatMessageIds, count, canTryTruncate);
-                    txnFinalized = true;
-                    ThrowIfError(Lmdb.mdb_txn_commit(txn));
-                }
-                finally
-                {
-                    if (!txnFinalized)
-                        Lmdb.mdb_txn_abort(txn);
-                }
+                using var txn = _environment.BeginTransaction();
+                ExecuteSuccessfullySentByFlatIdsInTxn(txn, flatMessageIds, count, canTryTruncate);
+                ThrowIfError(txn.Commit());
             }
             finally
             {
@@ -2435,59 +2187,47 @@ public class LmdbMessageStore : IMessageStore
         }
     }
 
-    private unsafe void ExecuteSuccessfullySentByFlatIdsInTxn(
-        IntPtr txn,
+    private void ExecuteSuccessfullySentByFlatIdsInTxn(
+        LightningTransaction txn,
         ReadOnlySpan<byte> flatMessageIds,
         int count,
         bool canTryTruncate)
     {
         if (count == 1)
         {
-            fixed (byte* keyPtr = flatMessageIds)
-            {
-                var kv = CreateMdbValue(16, keyPtr);
-                var rc = Lmdb.mdb_del(txn, _outgoingDbi, ref kv, IntPtr.Zero);
-                if (rc != MDBResultCode.Success && rc != MDBResultCode.NotFound)
-                    throw new StorageException("Error with LightningDB delete operation", rc);
-            }
+            var rc = txn.Delete(_outgoingDb, flatMessageIds.Slice(0, 16));
+            if (rc != MDBResultCode.Success && rc != MDBResultCode.NotFound)
+                throw new StorageException("Error with LightningDB delete operation", rc);
             return;
         }
 
-        var cursor = IntPtr.Zero;
+        var cursor = txn.CreateValueCursor(_outgoingDb);
+        var cursorOpen = true;
         try
         {
-            if (canTryTruncate
-                && Lmdb.mdb_stat(txn, _outgoingDbi, out var stat) == MDBResultCode.Success
-                && (long)stat.ms_entries == count)
+            if (canTryTruncate && txn.GetEntriesCount(_outgoingDb) == count)
             {
-                ThrowIfError(Lmdb.mdb_cursor_open(txn, _outgoingDbi, out cursor));
-                MDBValue k = default;
-                MDBValue v = default;
-                if (Lmdb.mdb_cursor_get(cursor, ref k, ref v, CursorOperation.First) == MDBResultCode.Success
-                    && k.AsSpan().SequenceEqual(flatMessageIds.Slice(0, 16))
-                    && Lmdb.mdb_cursor_get(cursor, ref k, ref v, CursorOperation.Last) == MDBResultCode.Success
-                    && k.AsSpan().SequenceEqual(flatMessageIds.Slice((count - 1) * 16, 16)))
+                if (cursor.First() == MDBResultCode.Success
+                    && cursor.CurrentKey.SequenceEqual(flatMessageIds.Slice(0, 16))
+                    && cursor.Last() == MDBResultCode.Success
+                    && cursor.CurrentKey.SequenceEqual(flatMessageIds.Slice((count - 1) * 16, 16)))
                 {
-                    Lmdb.mdb_cursor_close(cursor);
-                    cursor = IntPtr.Zero;
-                    ThrowIfError(Lmdb.mdb_drop(txn, _outgoingDbi, false));
+                    cursor.Dispose();
+                    cursorOpen = false;
+                    ThrowIfError(txn.TruncateDatabase(_outgoingDb));
                     return;
                 }
-            }
-            else
-            {
-                ThrowIfError(Lmdb.mdb_cursor_open(txn, _outgoingDbi, out cursor));
             }
 
             for (var i = 0; i < count; i++)
             {
-                DeleteKeyWithNativePinnedCursor(cursor, flatMessageIds.Slice(i * 16, 16), i == 0);
+                DeleteKeyWithPinnedCursor(ref cursor, flatMessageIds.Slice(i * 16, 16), i == 0);
             }
         }
         finally
         {
-            if (cursor != IntPtr.Zero)
-                Lmdb.mdb_cursor_close(cursor);
+            if (cursorOpen)
+                cursor.Dispose();
         }
     }
 
@@ -2509,19 +2249,9 @@ public class LmdbMessageStore : IMessageStore
 
                 BumpOutgoingWriteGeneration();
 
-                ThrowIfError(Lmdb.mdb_txn_begin(_envHandle, IntPtr.Zero, TransactionBeginFlags.None, out var txn));
-                var txnFinalized = false;
-                try
-                {
-                    ExecuteSuccessfullySentByFlatIdBatchesInTxn(txn, flatIdBatches, canTryTruncate);
-                    txnFinalized = true;
-                    ThrowIfError(Lmdb.mdb_txn_commit(txn));
-                }
-                finally
-                {
-                    if (!txnFinalized)
-                        Lmdb.mdb_txn_abort(txn);
-                }
+                using var txn = _environment.BeginTransaction();
+                ExecuteSuccessfullySentByFlatIdBatchesInTxn(txn, flatIdBatches, canTryTruncate);
+                ThrowIfError(txn.Commit());
             }
             finally
             {
@@ -2538,11 +2268,12 @@ public class LmdbMessageStore : IMessageStore
     }
 
     private void ExecuteSuccessfullySentByFlatIdBatchesInTxn(
-        IntPtr txn,
+        LightningTransaction txn,
         ReadOnlySpan<ReadOnlyMemory<byte>> flatIdBatches,
         bool canTryTruncate)
     {
-        var cursor = IntPtr.Zero;
+        var cursor = txn.CreateValueCursor(_outgoingDb);
+        var cursorOpen = true;
         try
         {
             if (canTryTruncate)
@@ -2551,33 +2282,25 @@ public class LmdbMessageStore : IMessageStore
                 for (var b = 0; b < flatIdBatches.Length; b++)
                     totalIds += flatIdBatches[b].Length / 16;
 
-                if (totalIds >= 32
-                    && Lmdb.mdb_stat(txn, _outgoingDbi, out var stat) == MDBResultCode.Success
-                    && (long)stat.ms_entries == totalIds)
+                if (totalIds >= 32 && txn.GetEntriesCount(_outgoingDb) == totalIds)
                 {
                     var firstBatchSpan = flatIdBatches[0].Span;
                     var lastBatchSpan = flatIdBatches[^1].Span;
                     if (firstBatchSpan.Length >= 16 && lastBatchSpan.Length >= 16)
                     {
-                        ThrowIfError(Lmdb.mdb_cursor_open(txn, _outgoingDbi, out cursor));
-                        MDBValue k = default;
-                        MDBValue v = default;
-                        if (Lmdb.mdb_cursor_get(cursor, ref k, ref v, CursorOperation.First) == MDBResultCode.Success
-                            && k.AsSpan().SequenceEqual(firstBatchSpan.Slice(0, 16))
-                            && Lmdb.mdb_cursor_get(cursor, ref k, ref v, CursorOperation.Last) == MDBResultCode.Success
-                            && k.AsSpan().SequenceEqual(lastBatchSpan.Slice(lastBatchSpan.Length - 16, 16)))
+                        if (cursor.First() == MDBResultCode.Success
+                            && cursor.CurrentKey.SequenceEqual(firstBatchSpan.Slice(0, 16))
+                            && cursor.Last() == MDBResultCode.Success
+                            && cursor.CurrentKey.SequenceEqual(lastBatchSpan.Slice(lastBatchSpan.Length - 16, 16)))
                         {
-                            Lmdb.mdb_cursor_close(cursor);
-                            cursor = IntPtr.Zero;
-                            ThrowIfError(Lmdb.mdb_drop(txn, _outgoingDbi, false));
+                            cursor.Dispose();
+                            cursorOpen = false;
+                            ThrowIfError(txn.TruncateDatabase(_outgoingDb));
                             return;
                         }
                     }
                 }
             }
-
-            if (cursor == IntPtr.Zero)
-                ThrowIfError(Lmdb.mdb_cursor_open(txn, _outgoingDbi, out cursor));
 
             var isFirst = true;
             for (var b = 0; b < flatIdBatches.Length; b++)
@@ -2586,15 +2309,15 @@ public class LmdbMessageStore : IMessageStore
                 var count = span.Length / 16;
                 for (var i = 0; i < count; i++)
                 {
-                    DeleteKeyWithNativePinnedCursor(cursor, span.Slice(i * 16, 16), isFirst);
+                    DeleteKeyWithPinnedCursor(ref cursor, span.Slice(i * 16, 16), isFirst);
                     isFirst = false;
                 }
             }
         }
         finally
         {
-            if (cursor != IntPtr.Zero)
-                Lmdb.mdb_cursor_close(cursor);
+            if (cursorOpen)
+                cursor.Dispose();
         }
     }
 
@@ -2607,7 +2330,7 @@ public class LmdbMessageStore : IMessageStore
         Span<byte> lastKeyBuffer)
         => ReadOutgoingGroups(groups, maxMessages, maxBytes, frameHeaderOffset, afterKey, lastKeyBuffer, out _);
 
-    public unsafe int ReadOutgoingGroups(
+    public int ReadOutgoingGroups(
         List<PooledOutgoingGroup> groups,
         int maxMessages,
         int maxBytes,
@@ -2626,43 +2349,40 @@ public class LmdbMessageStore : IMessageStore
         try
         {
             session = RentReadSession();
-            var cursor = session.GetOrRenewCursor(_outgoingDbi);
+            var cursor = session.GetOrRenewCursor(_outgoingDb);
 
-            MDBValue keyVal = default;
-            MDBValue dataVal = default;
             MDBResultCode rc;
+            ReadOnlySpan<byte> keySpan;
+            ReadOnlySpan<byte> valueSpan;
 
             if (afterKey.Length == 16)
             {
-                fixed (byte* afterPtr = afterKey)
-                {
-                    keyVal = CreateMdbValue(16, afterPtr);
-                    rc = Lmdb.mdb_cursor_get(cursor, ref keyVal, ref dataVal, CursorOperation.SetRange);
-                }
-
+                rc = cursor.SetRange(afterKey, out keySpan, out valueSpan);
                 if (rc != MDBResultCode.Success)
                     return 0;
 
-                if (keyVal.AsSpan().SequenceEqual(afterKey))
+                if (keySpan.SequenceEqual(afterKey))
                 {
-                    rc = Lmdb.mdb_cursor_get(cursor, ref keyVal, ref dataVal, CursorOperation.Next);
+                    (rc, var nextKey, var nextVal) = cursor.Next();
+                    keySpan = nextKey.AsSpan();
+                    valueSpan = nextVal.AsSpan();
                 }
             }
             else
             {
-                rc = Lmdb.mdb_cursor_get(cursor, ref keyVal, ref dataVal, CursorOperation.First);
+                (rc, var firstKey, var firstVal) = cursor.First();
+                keySpan = firstKey.AsSpan();
+                valueSpan = firstVal.AsSpan();
             }
 
             var total = 0;
             var totalBytes = 0;
             PooledOutgoingGroup? lastGroup = null;
-            MDBValue lastKeyVal = default;
+            ReadOnlySpan<byte> lastKeySpan = default;
             var isV2 = _v2Serializer is not null;
 
             while (rc == MDBResultCode.Success)
             {
-                var valueSpan = dataVal.AsSpan();
-
                 if (isV2 && MessageFormatV2.IsBatchRecord(valueSpan))
                 {
                     MessageFormatV2.ReadBatchRecordHeader(valueSpan, out var chunkMsgCount, out var chunkPayloadBytes);
@@ -2676,19 +2396,21 @@ public class LmdbMessageStore : IMessageStore
                     if (MessageFormatV2.TryReadRoutingSpans(payloadSpan, out _, out var chunkQueueUtf8, out var chunkDestUtf8))
                     {
                         var target = FindOrRentOutgoingGroup(groups, ref lastGroup, chunkDestUtf8, chunkQueueUtf8, frameHeaderOffset, maxBytes, maxMessages);
-                        target.AppendRawBatch(keyVal.AsSpan(), payloadSpan, chunkMsgCount);
-                        lastKeyVal = keyVal;
+                        target.AppendRawBatch(keySpan, payloadSpan, chunkMsgCount);
+                        lastKeySpan = keySpan;
 
                         total += chunkMsgCount;
                         totalBytes += chunkPayloadBytes;
                         if (total >= maxMessages)
                         {
-                            hasMore = Lmdb.mdb_cursor_get(cursor, ref keyVal, ref dataVal, CursorOperation.Next) == MDBResultCode.Success;
+                            hasMore = cursor.Next().resultCode == MDBResultCode.Success;
                             break;
                         }
                     }
 
-                    rc = Lmdb.mdb_cursor_get(cursor, ref keyVal, ref dataVal, CursorOperation.Next);
+                    (rc, var nk, var nv) = cursor.Next();
+                    keySpan = nk.AsSpan();
+                    valueSpan = nv.AsSpan();
                     continue;
                 }
 
@@ -2708,26 +2430,26 @@ public class LmdbMessageStore : IMessageStore
                     var target = FindOrRentOutgoingGroup(groups, ref lastGroup, destUtf8, queueUtf8, frameHeaderOffset, maxBytes, maxMessages);
 
                     target.AppendRawMessage(msgId, valueSpan);
-                    lastKeyVal = keyVal;
+                    lastKeySpan = keySpan;
 
                     total++;
                     totalBytes += valueSpan.Length;
                     if (total >= maxMessages)
                     {
                         // Peek whether at least one more message exists so pipelining only starts when needed
-                        hasMore = Lmdb.mdb_cursor_get(cursor, ref keyVal, ref dataVal, CursorOperation.Next) == MDBResultCode.Success;
+                        hasMore = cursor.Next().resultCode == MDBResultCode.Success;
                         break;
                     }
                 }
 
-                rc = Lmdb.mdb_cursor_get(cursor, ref keyVal, ref dataVal, CursorOperation.Next);
+                (rc, var nextK, var nextV) = cursor.Next();
+                keySpan = nextK.AsSpan();
+                valueSpan = nextV.AsSpan();
             }
 
-            if (total > 0 && lastKeyBuffer.Length >= 16)
+            if (total > 0 && lastKeyBuffer.Length >= 16 && lastKeySpan.Length >= 16)
             {
-                var lkSpan = lastKeyVal.AsSpan();
-                if (lkSpan.Length >= 16)
-                    lkSpan[..16].CopyTo(lastKeyBuffer);
+                lastKeySpan[..16].CopyTo(lastKeyBuffer);
             }
 
             return total;
@@ -2781,11 +2503,10 @@ public class LmdbMessageStore : IMessageStore
         {
             using var tx = _environment.BeginTransaction(TransactionBeginFlags.ReadOnly);
             var db = GetCachedDatabase(queueName);
-            var result = tx.Get(db, id);
-            ThrowIfReadError(result.resultCode);
-            if (result.resultCode == MDBResultCode.Success)
+            var getRc = tx.Get(db, id, out var messageBuffer);
+            ThrowIfReadError(getRc);
+            if (getRc == MDBResultCode.Success)
             {
-                var messageBuffer = result.value.AsSpan();
                 if (_v2Serializer is not null && MessageFormatV2.IsBatchRecord(messageBuffer))
                 {
                     if (TryFindMessageInBatchRecord(messageBuffer, id, out var foundSpan))
@@ -2797,34 +2518,32 @@ public class LmdbMessageStore : IMessageStore
 
             if (_v2Serializer is not null)
             {
-                using var cursor = tx.CreateCursor(db);
+                using var cursor = tx.CreateValueCursor(db);
                 var setRc = cursor.SetRange(id);
-                (MDBResultCode resultCode, MDBValue key, MDBValue value) candidate;
+                MDBResultCode candRc;
                 if (setRc == MDBResultCode.Success)
-                    candidate = cursor.Previous();
+                    candRc = cursor.Previous();
                 else if (setRc == MDBResultCode.NotFound)
-                    candidate = cursor.Last();
+                    candRc = cursor.Last();
                 else
                     return null;
 
-                if (candidate.resultCode == MDBResultCode.Success)
+                if (candRc == MDBResultCode.Success)
                 {
-                    var candSpan = candidate.value.AsSpan();
+                    var candSpan = cursor.CurrentValue;
                     if (MessageFormatV2.IsBatchRecord(candSpan) && TryFindMessageInBatchRecord(candSpan, id, out var foundSpan))
                         return _v2Serializer.ToMessage(foundSpan);
                 }
 
                 // Fallback scan over any batch records (handles non-monotonic or interleaved multi-producer chunks)
-                if (_hasBatchRecords)
+                if (_hasBatchRecords && cursor.TryMoveFirst())
                 {
-                    var scan = cursor.First();
-                    while (scan.resultCode == MDBResultCode.Success)
+                    do
                     {
-                        var scanSpan = scan.value.AsSpan();
+                        var scanSpan = cursor.CurrentValue;
                         if (MessageFormatV2.IsBatchRecord(scanSpan) && TryFindMessageInBatchRecord(scanSpan, id, out var foundSpan))
                             return _v2Serializer.ToMessage(foundSpan);
-                        scan = cursor.Next();
-                    }
+                    } while (cursor.TryMoveNext());
                 }
             }
 
@@ -2901,14 +2620,20 @@ public class LmdbMessageStore : IMessageStore
         {
             using var tx = _environment.BeginTransaction(TransactionBeginFlags.ReadOnly);
             using var db = tx.OpenDatabase();
-            using var cursor = tx.CreateCursor(db);
-            
-            // LMDB 1.0 stores named database keys NUL-terminated; trim trailing NUL bytes
-            foreach (var (key, _) in cursor.AsEnumerable())
+            using var cursor = tx.CreateValueCursor(db);
+
+            // LMDB 1.0 stores named database keys NUL-terminated; filter via IsDatabase and trim trailing NUL bytes
+            if (cursor.TryMoveFirst())
             {
-                var keyBytes = key.AsSpan().TrimEnd((byte)0);
-                var queueName = Encoding.UTF8.GetString(keyBytes);
-                list.Add(queueName);
+                do
+                {
+                    if (cursor.IsDatabase)
+                    {
+                        var keyBytes = cursor.CurrentKey.TrimEnd((byte)0);
+                        var queueName = Encoding.UTF8.GetString(keyBytes);
+                        list.Add(queueName);
+                    }
+                } while (cursor.TryMoveNext());
             }
         }
         finally
@@ -3133,7 +2858,7 @@ public class LmdbMessageStore : IMessageStore
             }
         }
 
-        var dbi = GetDatabaseHandle(GetCachedDatabase(queueName));
+        var db = GetCachedDatabase(queueName);
         Span<byte> chunkKeyToSplit = stackalloc byte[16];
 
         var storageKeys = _tlsStorageKeys;
@@ -3160,30 +2885,28 @@ public class LmdbMessageStore : IMessageStore
             try
             {
                 session = RentReadSession();
-                var cursor = session.GetOrRenewCursor(dbi);
+                var cursor = session.GetOrRenewCursor(db);
 
-                MDBValue keyVal = default;
-                MDBValue dataVal = default;
-                var rc = Lmdb.mdb_cursor_get(cursor, ref keyVal, ref dataVal, CursorOperation.First);
+                var (rc, firstK, firstV) = cursor.First();
                 if (rc != MDBResultCode.Success)
                     return 0;
 
+                ReadOnlySpan<byte> keySpan = firstK.AsSpan();
+                ReadOnlySpan<byte> valSpan = firstV.AsSpan();
+
                 if (previousFirstKey.Length == 16
                     && previousLastKey.Length == 16
-                    && keyVal.AsSpan().SequenceEqual(previousFirstKey))
+                    && keySpan.SequenceEqual(previousFirstKey))
                 {
-                    fixed (byte* prevLastPtr = previousLastKey)
-                    {
-                        keyVal = CreateMdbValue(16, prevLastPtr);
-                        rc = Lmdb.mdb_cursor_get(cursor, ref keyVal, ref dataVal, CursorOperation.SetRange);
-                    }
-
+                    rc = cursor.SetRange(previousLastKey, out keySpan, out valSpan);
                     if (rc != MDBResultCode.Success)
                         return 0;
 
-                    if (keyVal.AsSpan().SequenceEqual(previousLastKey))
+                    if (keySpan.SequenceEqual(previousLastKey))
                     {
-                        rc = Lmdb.mdb_cursor_get(cursor, ref keyVal, ref dataVal, CursorOperation.Next);
+                        (rc, var nextK, var nextV) = cursor.Next();
+                        keySpan = nextK.AsSpan();
+                        valSpan = nextV.AsSpan();
                     }
                 }
 
@@ -3197,20 +2920,18 @@ public class LmdbMessageStore : IMessageStore
                     _tlsReadSlices = slices;
                 }
 
-                MDBValue lastKeyVal = default;
+                ReadOnlySpan<byte> lastKeySpan = default;
                 var keysSpan = storageKeys.AsSpan();
 
                 while (rc == MDBResultCode.Success && count < maxBatchSize)
                 {
-                    var valSpan = dataVal.AsSpan();
                     if (MessageFormatV2.IsBatchRecord(valSpan))
                     {
                         MessageFormatV2.ReadBatchRecordHeader(valSpan, out var chunkMsgCount, out _);
                         if (count == 0 && chunkMsgCount > maxBatchSize)
                         {
-                            var ks = keyVal.AsSpan();
-                            if (ks.Length >= 16)
-                                ks[..16].CopyTo(chunkKeyToSplit);
+                            if (keySpan.Length >= 16)
+                                keySpan[..16].CopyTo(chunkKeyToSplit);
                             needSplit = true;
                             break;
                         }
@@ -3221,14 +2942,13 @@ public class LmdbMessageStore : IMessageStore
                             break;
                         }
 
-                        var chunkKeySpan = keyVal.AsSpan();
-                        if (count == 0 && firstKeyBuffer.Length >= 16 && chunkKeySpan.Length >= 16)
-                            chunkKeySpan[..16].CopyTo(firstKeyBuffer);
-                        lastKeyVal = keyVal;
+                        if (count == 0 && firstKeyBuffer.Length >= 16 && keySpan.Length >= 16)
+                            keySpan[..16].CopyTo(firstKeyBuffer);
+                        lastKeySpan = keySpan;
 
-                        if (chunkKeySpan.Length >= 16)
+                        if (keySpan.Length >= 16)
                         {
-                            chunkKeySpan[..16].CopyTo(keysSpan.Slice(keyCount * 16, 16));
+                            keySpan[..16].CopyTo(keysSpan.Slice(keyCount * 16, 16));
                             keyCount++;
                         }
 
@@ -3246,14 +2966,13 @@ public class LmdbMessageStore : IMessageStore
                     }
                     else
                     {
-                        var ks = keyVal.AsSpan();
-                        if (count == 0 && firstKeyBuffer.Length >= 16 && ks.Length >= 16)
-                            ks[..16].CopyTo(firstKeyBuffer);
-                        lastKeyVal = keyVal;
+                        if (count == 0 && firstKeyBuffer.Length >= 16 && keySpan.Length >= 16)
+                            keySpan[..16].CopyTo(firstKeyBuffer);
+                        lastKeySpan = keySpan;
 
-                        if (ks.Length >= 16)
+                        if (keySpan.Length >= 16)
                         {
-                            ks[..16].CopyTo(keysSpan.Slice(keyCount * 16, 16));
+                            keySpan[..16].CopyTo(keysSpan.Slice(keyCount * 16, 16));
                             keyCount++;
                         }
 
@@ -3261,19 +2980,21 @@ public class LmdbMessageStore : IMessageStore
                     }
 
                     if (count < maxBatchSize)
-                        rc = Lmdb.mdb_cursor_get(cursor, ref keyVal, ref dataVal, CursorOperation.Next);
+                    {
+                        (rc, var nk, var nv) = cursor.Next();
+                        keySpan = nk.AsSpan();
+                        valSpan = nv.AsSpan();
+                    }
                     else
-                        hasMore = Lmdb.mdb_cursor_get(cursor, ref keyVal, ref dataVal, CursorOperation.Next) == MDBResultCode.Success;
+                    {
+                        hasMore = cursor.Next().resultCode == MDBResultCode.Success;
+                    }
                 }
 
                 if (!needSplit && count > 0)
                 {
-                    if (lastKeyBuffer.Length >= 16)
-                    {
-                        var lkSpan = lastKeyVal.AsSpan();
-                        if (lkSpan.Length >= 16)
-                            lkSpan[..16].CopyTo(lastKeyBuffer);
-                    }
+                    if (lastKeyBuffer.Length >= 16 && lastKeySpan.Length >= 16)
+                        lastKeySpan[..16].CopyTo(lastKeyBuffer);
 
                     var batchView = new MessageBatchView(slices.AsSpan(0, count), _v2Serializer, ref acked);
                     keepRunning = handler(batchView);
@@ -3288,7 +3009,7 @@ public class LmdbMessageStore : IMessageStore
 
             if (needSplit)
             {
-                SplitChunkIntoIndividualMessages(dbi, chunkKeyToSplit);
+                SplitChunkIntoIndividualMessages(db, chunkKeyToSplit);
                 continue;
             }
 
@@ -3370,7 +3091,7 @@ public class LmdbMessageStore : IMessageStore
         if (maxCount <= 0)
             return 0;
 
-        var dbi = GetDatabaseHandle(GetCachedDatabase(queueName));
+        var db = GetCachedDatabase(queueName);
         Span<byte> chunkKeyToSplit = stackalloc byte[16];
 
         for (var splitAttempt = 0; splitAttempt < 8; splitAttempt++)
@@ -3381,30 +3102,28 @@ public class LmdbMessageStore : IMessageStore
             try
             {
                 session = RentReadSession();
-                var cursor = session.GetOrRenewCursor(dbi);
+                var cursor = session.GetOrRenewCursor(db);
 
-                MDBValue keyVal = default;
-                MDBValue dataVal = default;
-                var rc = Lmdb.mdb_cursor_get(cursor, ref keyVal, ref dataVal, CursorOperation.First);
+                var (rc, firstK, firstV) = cursor.First();
                 if (rc != MDBResultCode.Success)
                     return 0;
 
+                ReadOnlySpan<byte> keySpan = firstK.AsSpan();
+                ReadOnlySpan<byte> valSpan = firstV.AsSpan();
+
                 if (previousFirstKey.Length == 16
                     && previousLastKey.Length == 16
-                    && keyVal.AsSpan().SequenceEqual(previousFirstKey))
+                    && keySpan.SequenceEqual(previousFirstKey))
                 {
-                    fixed (byte* prevLastPtr = previousLastKey)
-                    {
-                        keyVal = CreateMdbValue(16, prevLastPtr);
-                        rc = Lmdb.mdb_cursor_get(cursor, ref keyVal, ref dataVal, CursorOperation.SetRange);
-                    }
-
+                    rc = cursor.SetRange(previousLastKey, out keySpan, out valSpan);
                     if (rc != MDBResultCode.Success)
                         return 0;
 
-                    if (keyVal.AsSpan().SequenceEqual(previousLastKey))
+                    if (keySpan.SequenceEqual(previousLastKey))
                     {
-                        rc = Lmdb.mdb_cursor_get(cursor, ref keyVal, ref dataVal, CursorOperation.Next);
+                        (rc, var nextK, var nextV) = cursor.Next();
+                        keySpan = nextK.AsSpan();
+                        valSpan = nextV.AsSpan();
                     }
                 }
 
@@ -3427,11 +3146,10 @@ public class LmdbMessageStore : IMessageStore
                     var count = 0;
                     var keyCount = 0;
                     long totalPayloadBytes = 0;
-                    MDBValue lastKeyVal = default;
+                    ReadOnlySpan<byte> lastKeySpan = default;
 
                     while (rc == MDBResultCode.Success && count < maxCount)
                     {
-                        var valSpan = dataVal.AsSpan();
                         if (MessageFormatV2.IsBatchRecord(valSpan))
                         {
                             MessageFormatV2.ReadBatchRecordHeader(valSpan, out var chunkMsgCount, out _);
@@ -3439,9 +3157,8 @@ public class LmdbMessageStore : IMessageStore
                             {
                                 // Consumer requested fewer messages than this chunk holds (e.g. Receive() or small maxBatchSize).
                                 // Release read tx cleanly, split chunk into individual records synchronously on this thread, and retry.
-                                var ks = keyVal.AsSpan();
-                                if (ks.Length >= 16)
-                                    ks[..16].CopyTo(chunkKeyToSplit);
+                                if (keySpan.Length >= 16)
+                                    keySpan[..16].CopyTo(chunkKeyToSplit);
                                 needSplit = true;
                                 break;
                             }
@@ -3453,14 +3170,13 @@ public class LmdbMessageStore : IMessageStore
                                 break;
                             }
 
-                            var chunkKeySpan = keyVal.AsSpan();
-                            if (count == 0 && firstKeyBuffer.Length >= 16 && chunkKeySpan.Length >= 16)
-                                chunkKeySpan[..16].CopyTo(firstKeyBuffer);
-                            lastKeyVal = keyVal;
+                            if (count == 0 && firstKeyBuffer.Length >= 16 && keySpan.Length >= 16)
+                                keySpan[..16].CopyTo(firstKeyBuffer);
+                            lastKeySpan = keySpan;
 
-                            if (recordStorageKeys && keyCount < maxStorageKeys && chunkKeySpan.Length >= 16)
+                            if (recordStorageKeys && keyCount < maxStorageKeys && keySpan.Length >= 16)
                             {
-                                chunkKeySpan[..16].CopyTo(storageKeysBuffer.Slice(keyCount * 16, 16));
+                                keySpan[..16].CopyTo(storageKeysBuffer.Slice(keyCount * 16, 16));
                                 keyCount++;
                             }
 
@@ -3482,14 +3198,13 @@ public class LmdbMessageStore : IMessageStore
                         }
                         else
                         {
-                            var ks = keyVal.AsSpan();
-                            if (count == 0 && firstKeyBuffer.Length >= 16 && ks.Length >= 16)
-                                ks[..16].CopyTo(firstKeyBuffer);
-                            lastKeyVal = keyVal;
+                            if (count == 0 && firstKeyBuffer.Length >= 16 && keySpan.Length >= 16)
+                                keySpan[..16].CopyTo(firstKeyBuffer);
+                            lastKeySpan = keySpan;
 
-                            if (recordStorageKeys && keyCount < maxStorageKeys && ks.Length >= 16)
+                            if (recordStorageKeys && keyCount < maxStorageKeys && keySpan.Length >= 16)
                             {
-                                ks[..16].CopyTo(storageKeysBuffer.Slice(keyCount * 16, 16));
+                                keySpan[..16].CopyTo(storageKeysBuffer.Slice(keyCount * 16, 16));
                                 keyCount++;
                             }
 
@@ -3498,20 +3213,22 @@ public class LmdbMessageStore : IMessageStore
                         }
 
                         if (count < maxCount)
-                            rc = Lmdb.mdb_cursor_get(cursor, ref keyVal, ref dataVal, CursorOperation.Next);
+                        {
+                            (rc, var nk, var nv) = cursor.Next();
+                            keySpan = nk.AsSpan();
+                            valSpan = nv.AsSpan();
+                        }
                         else
-                            hasMore = Lmdb.mdb_cursor_get(cursor, ref keyVal, ref dataVal, CursorOperation.Next) == MDBResultCode.Success;
+                        {
+                            hasMore = cursor.Next().resultCode == MDBResultCode.Success;
+                        }
                     }
 
                     if (!needSplit)
                     {
                         storageKeyCount = keyCount;
-                        if (count > 0 && lastKeyBuffer.Length >= 16)
-                        {
-                            var lkSpan = lastKeyVal.AsSpan();
-                            if (lkSpan.Length >= 16)
-                                lkSpan[..16].CopyTo(lastKeyBuffer);
-                        }
+                        if (count > 0 && lastKeyBuffer.Length >= 16 && lastKeySpan.Length >= 16)
+                            lastKeySpan[..16].CopyTo(lastKeyBuffer);
 
                         if (count == 0)
                             return 0;
@@ -3596,33 +3313,34 @@ public class LmdbMessageStore : IMessageStore
                     var maxStorageKeys = storageKeysBuffer.Length / 16;
                     var genericCount = 0;
                     var genericKeyCount = 0;
-                    MDBValue lastGenericKey = default;
+                    ReadOnlySpan<byte> lastGenericKeySpan = default;
                     while (rc == MDBResultCode.Success && genericCount < maxCount)
                     {
-                        destination[genericCount] = _serializer.ToMessage(dataVal.AsSpan());
-                        var ks = keyVal.AsSpan();
-                        if (genericCount == 0 && firstKeyBuffer.Length >= 16 && ks.Length >= 16)
-                            ks[..16].CopyTo(firstKeyBuffer);
-                        if (recordStorageKeys && genericKeyCount < maxStorageKeys && ks.Length >= 16)
+                        destination[genericCount] = _serializer.ToMessage(valSpan);
+                        if (genericCount == 0 && firstKeyBuffer.Length >= 16 && keySpan.Length >= 16)
+                            keySpan[..16].CopyTo(firstKeyBuffer);
+                        if (recordStorageKeys && genericKeyCount < maxStorageKeys && keySpan.Length >= 16)
                         {
-                            ks[..16].CopyTo(storageKeysBuffer.Slice(genericKeyCount * 16, 16));
+                            keySpan[..16].CopyTo(storageKeysBuffer.Slice(genericKeyCount * 16, 16));
                             genericKeyCount++;
                         }
-                        lastGenericKey = keyVal;
+                        lastGenericKeySpan = keySpan;
                         genericCount++;
                         if (genericCount < maxCount)
-                            rc = Lmdb.mdb_cursor_get(cursor, ref keyVal, ref dataVal, CursorOperation.Next);
+                        {
+                            (rc, var nk, var nv) = cursor.Next();
+                            keySpan = nk.AsSpan();
+                            valSpan = nv.AsSpan();
+                        }
                         else
-                            hasMore = Lmdb.mdb_cursor_get(cursor, ref keyVal, ref dataVal, CursorOperation.Next) == MDBResultCode.Success;
+                        {
+                            hasMore = cursor.Next().resultCode == MDBResultCode.Success;
+                        }
                     }
 
                     storageKeyCount = genericKeyCount;
-                    if (genericCount > 0 && lastKeyBuffer.Length >= 16)
-                    {
-                        var ks = lastGenericKey.AsSpan();
-                        if (ks.Length >= 16)
-                            ks[..16].CopyTo(lastKeyBuffer);
-                    }
+                    if (genericCount > 0 && lastKeyBuffer.Length >= 16 && lastGenericKeySpan.Length >= 16)
+                        lastGenericKeySpan[..16].CopyTo(lastKeyBuffer);
 
                     return genericCount;
                 }
@@ -3637,7 +3355,7 @@ public class LmdbMessageStore : IMessageStore
             if (needSplit)
             {
                 // Strictly on the same thread with NO read transaction held: split the oversized chunk and retry
-                SplitChunkIntoIndividualMessages(dbi, chunkKeyToSplit);
+                SplitChunkIntoIndividualMessages(db, chunkKeyToSplit);
             }
         }
 
@@ -3710,11 +3428,11 @@ public class LmdbMessageStore : IMessageStore
     public void SuccessfullyReceived(Message message)
     {
         CheckDisposed();
-        var dbi = GetDatabaseHandle(GetCachedDatabase(message.Queue.Span));
-        SuccessfullyReceivedByDbi(dbi, message.Id.MessageIdentifier);
+        var db = GetCachedDatabase(message.Queue.Span);
+        SuccessfullyReceivedByDb(db, message.Id.MessageIdentifier);
     }
 
-    internal unsafe void SuccessfullyReceivedByDbi(uint dbi, Guid messageId)
+    internal void SuccessfullyReceivedByDb(LightningDatabase db, Guid messageId)
     {
         CheckDisposed();
 
@@ -3724,19 +3442,9 @@ public class LmdbMessageStore : IMessageStore
             try
             {
                 BumpWriteGeneration();
-                ThrowIfError(Lmdb.mdb_txn_begin(_envHandle, IntPtr.Zero, TransactionBeginFlags.None, out var txn));
-                var txnFinalized = false;
-                try
-                {
-                    DeleteSingleKeyNative(txn, dbi, messageId);
-                    txnFinalized = true;
-                    ThrowIfError(Lmdb.mdb_txn_commit(txn));
-                }
-                finally
-                {
-                    if (!txnFinalized)
-                        Lmdb.mdb_txn_abort(txn);
-                }
+                using var txn = _environment.BeginTransaction();
+                DeleteSingleKey(txn, db, messageId);
+                ThrowIfError(txn.Commit());
             }
             finally
             {
@@ -3748,25 +3456,19 @@ public class LmdbMessageStore : IMessageStore
         EnqueueOrLeadCoalescedWrite(new PendingWriteOp
         {
             Kind = PendingWriteKind.SuccessfullyReceivedSingle,
-            Dbi = dbi,
+            Database = db,
             MessageId = messageId
         });
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private unsafe void DeleteSingleKeyNative(IntPtr txn, uint dbi, Guid messageId)
+    private void DeleteSingleKey(LightningTransaction txn, LightningDatabase db, Guid messageId)
     {
-        if (BitConverter.IsLittleEndian)
-        {
-            var idSpan = new ReadOnlySpan<byte>((byte*)&messageId, 16);
-            DeleteIndividualMessageNative(txn, dbi, idSpan, checkBatchRecords: _v2Serializer is not null);
-        }
-        else
-        {
-            Span<byte> id = stackalloc byte[16];
-            messageId.TryWriteBytes(id);
-            DeleteIndividualMessageNative(txn, dbi, id, checkBatchRecords: _v2Serializer is not null);
-        }
+        Span<byte> idBuf = stackalloc byte[16];
+        ReadOnlySpan<byte> idSpan = BitConverter.IsLittleEndian
+            ? MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref messageId, 1))
+            : WriteGuidToSpan(messageId, idBuf);
+        DeleteIndividualMessage(txn, db, idSpan, checkBatchRecords: _v2Serializer is not null);
     }
 
     private void SuccessfullyReceived(LightningTransaction tx, Message message)
@@ -3790,7 +3492,7 @@ public class LmdbMessageStore : IMessageStore
         message.Id.MessageIdentifier.TryWriteBytes(id);
         if (_v2Serializer is not null)
         {
-            DeleteIndividualMessageNative(GetTransactionHandle(tx), GetDatabaseHandle(db), id, checkBatchRecords: true);
+            DeleteIndividualMessage(tx, db, id, checkBatchRecords: true);
             return;
         }
         var result = tx.Delete(db, id);
@@ -3802,8 +3504,7 @@ public class LmdbMessageStore : IMessageStore
     {
         CheckDisposed();
         var tx = transaction.Transaction;
-        var db = GetCachedDatabase(OutgoingQueue);
-        StoreOutgoing(tx, db, message);
+        StoreOutgoing(tx, _outgoingDb, message);
     }
 
     public void StoreOutgoing(Message message)
@@ -3817,26 +3518,18 @@ public class LmdbMessageStore : IMessageStore
             try
             {
                 BumpOutgoingWriteGeneration();
-                ThrowIfError(Lmdb.mdb_txn_begin(_envHandle, IntPtr.Zero, TransactionBeginFlags.None, out var txn));
-                var txnFinalized = false;
-                var cursor = IntPtr.Zero;
+                using var txn = _environment.BeginTransaction();
+                var cursor = txn.CreateValueCursor(_outgoingDb);
                 try
                 {
-                    ThrowIfError(Lmdb.mdb_cursor_open(txn, _outgoingDbi, out cursor));
                     V2MessageSerializer.EncodeMruCache mru = default;
-                    StoreOutgoingNativeCursor(cursor, in message, ref mru);
-                    Lmdb.mdb_cursor_close(cursor);
-                    cursor = IntPtr.Zero;
-                    txnFinalized = true;
-                    ThrowIfError(Lmdb.mdb_txn_commit(txn));
+                    StoreOutgoingCursor(ref cursor, in message, ref mru);
                 }
                 finally
                 {
-                    if (cursor != IntPtr.Zero)
-                        Lmdb.mdb_cursor_close(cursor);
-                    if (!txnFinalized)
-                        Lmdb.mdb_txn_abort(txn);
+                    cursor.Dispose();
                 }
+                ThrowIfError(txn.Commit());
             }
             finally
             {
@@ -3871,29 +3564,21 @@ public class LmdbMessageStore : IMessageStore
         try
         {
             BumpOutgoingWriteGeneration();
-            ThrowIfError(Lmdb.mdb_txn_begin(_envHandle, IntPtr.Zero, TransactionBeginFlags.None, out var txn));
-            var txnFinalized = false;
-            var cursor = IntPtr.Zero;
+            using var txn = _environment.BeginTransaction();
+            var cursor = txn.CreateValueCursor(_outgoingDb);
             try
             {
-                ThrowIfError(Lmdb.mdb_cursor_open(txn, _outgoingDbi, out cursor));
                 V2MessageSerializer.EncodeMruCache mru = default;
                 foreach (var message in messages)
                 {
-                    StoreOutgoingNativeCursor(cursor, in message, ref mru);
+                    StoreOutgoingCursor(ref cursor, in message, ref mru);
                 }
-                Lmdb.mdb_cursor_close(cursor);
-                cursor = IntPtr.Zero;
-                txnFinalized = true;
-                ThrowIfError(Lmdb.mdb_txn_commit(txn));
             }
             finally
             {
-                if (cursor != IntPtr.Zero)
-                    Lmdb.mdb_cursor_close(cursor);
-                if (!txnFinalized)
-                    Lmdb.mdb_txn_abort(txn);
+                cursor.Dispose();
             }
+            ThrowIfError(txn.Commit());
         }
         finally
         {
@@ -3920,7 +3605,7 @@ public class LmdbMessageStore : IMessageStore
             return ValueTask.CompletedTask;
         }
 
-        var dbi = GetDatabaseHandle(GetCachedDatabase(queueName));
+        var db = GetCachedDatabase(queueName);
         var byteCount = keyCount * 16;
         var rented = System.Buffers.ArrayPool<byte>.Shared.Rent(byteCount);
         flatStorageKeys.Slice(0, byteCount).CopyTo(rented);
@@ -3929,7 +3614,7 @@ public class LmdbMessageStore : IMessageStore
             new PendingWriteOp
             {
                 Kind = PendingWriteKind.DeleteIncomingByStorageKeysArray,
-                Dbi = dbi,
+                Database = db,
                 KeysArray = rented,
                 Count = keyCount,
                 ExpectedGen = expectedWriteGeneration
@@ -3949,33 +3634,25 @@ public class LmdbMessageStore : IMessageStore
 
         var queueName = message.QueueString
             ?? throw new ArgumentException("Message must specify a queue name.", nameof(message));
-        var dbi = GetDatabaseHandle(GetCachedDatabase(queueName));
+        var db = GetCachedDatabase(queueName);
 
         if (_isNoSync && !Volatile.Read(ref _writeBatchScheduled) && TryEnterWrite())
         {
             try
             {
                 BumpWriteGeneration();
-                ThrowIfError(Lmdb.mdb_txn_begin(_envHandle, IntPtr.Zero, TransactionBeginFlags.None, out var txn));
-                var txnFinalized = false;
-                var cursor = IntPtr.Zero;
+                using var txn = _environment.BeginTransaction();
+                var cursor = txn.CreateValueCursor(db);
                 try
                 {
-                    ThrowIfError(Lmdb.mdb_cursor_open(txn, dbi, out cursor));
                     V2MessageSerializer.EncodeMruCache mru = default;
-                    StoreOutgoingNativeCursor(cursor, in message, ref mru);
-                    Lmdb.mdb_cursor_close(cursor);
-                    cursor = IntPtr.Zero;
-                    txnFinalized = true;
-                    ThrowIfError(Lmdb.mdb_txn_commit(txn));
+                    StoreOutgoingCursor(ref cursor, in message, ref mru);
                 }
                 finally
                 {
-                    if (cursor != IntPtr.Zero)
-                        Lmdb.mdb_cursor_close(cursor);
-                    if (!txnFinalized)
-                        Lmdb.mdb_txn_abort(txn);
+                    cursor.Dispose();
                 }
+                ThrowIfError(txn.Commit());
             }
             finally
             {
@@ -3989,7 +3666,7 @@ public class LmdbMessageStore : IMessageStore
             new PendingWriteOp
             {
                 Kind = PendingWriteKind.StoreIncomingSingle,
-                Dbi = dbi,
+                Database = db,
                 Message = message
             },
             onCommitted: onCommitted,
@@ -4002,7 +3679,7 @@ public class LmdbMessageStore : IMessageStore
     public bool HasPendingOutgoing()
     {
         CheckDisposed();
-        return HasEntriesByDbi(_outgoingDbi);
+        return HasEntriesByDb(_outgoingDb);
     }
 
     /// <summary>
@@ -4011,8 +3688,7 @@ public class LmdbMessageStore : IMessageStore
     public bool HasPendingIncoming(string queueName)
     {
         CheckDisposed();
-        var dbi = GetDatabaseHandle(GetCachedDatabase(queueName));
-        return HasEntriesByDbi(dbi);
+        return HasEntriesByDb(GetCachedDatabase(queueName));
     }
 
     /// <summary>
@@ -4021,7 +3697,7 @@ public class LmdbMessageStore : IMessageStore
     public long GetPendingOutgoingCount()
     {
         CheckDisposed();
-        return CountMessagesByDbi(_outgoingDbi);
+        return CountMessagesByDb(_outgoingDb);
     }
 
     /// <summary>
@@ -4030,11 +3706,10 @@ public class LmdbMessageStore : IMessageStore
     public long GetPendingIncomingCount(string queueName)
     {
         CheckDisposed();
-        var dbi = GetDatabaseHandle(GetCachedDatabase(queueName));
-        return CountMessagesByDbi(dbi);
+        return CountMessagesByDb(GetCachedDatabase(queueName));
     }
 
-    private bool HasEntriesByDbi(uint dbi)
+    private bool HasEntriesByDb(LightningDatabase db)
     {
         var readEntered = false;
         PooledReadSession? session = null;
@@ -4053,8 +3728,7 @@ public class LmdbMessageStore : IMessageStore
             }
 
             session = RentReadSession();
-            return Lmdb.mdb_stat(session.TxnHandle, dbi, out var stat) == MDBResultCode.Success
-                && stat.ms_entries > 0;
+            return session.Txn!.GetEntriesCount(db) > 0;
         }
         finally
         {
@@ -4068,7 +3742,7 @@ public class LmdbMessageStore : IMessageStore
         }
     }
 
-    private long CountMessagesByDbi(uint dbi)
+    private long CountMessagesByDb(LightningDatabase db)
     {
         var readEntered = false;
         PooledReadSession? session = null;
@@ -4087,16 +3761,15 @@ public class LmdbMessageStore : IMessageStore
             }
 
             session = RentReadSession();
-            if (Lmdb.mdb_stat(session.TxnHandle, dbi, out var stat) != MDBResultCode.Success || stat.ms_entries == 0)
+            var entries = session.Txn!.GetEntriesCount(db);
+            if (entries == 0)
                 return 0;
 
             if (!_hasBatchRecords)
-                return (long)stat.ms_entries;
+                return entries;
 
-            var cursor = session.GetOrRenewCursor(dbi);
-            MDBValue key = default;
-            MDBValue value = default;
-            var rc = Lmdb.mdb_cursor_get(cursor, ref key, ref value, CursorOperation.First);
+            var cursor = session.GetOrRenewCursor(db);
+            var (rc, _, value) = cursor.First();
             long total = 0;
             while (rc == MDBResultCode.Success)
             {
@@ -4110,7 +3783,7 @@ public class LmdbMessageStore : IMessageStore
                 {
                     total++;
                 }
-                rc = Lmdb.mdb_cursor_get(cursor, ref key, ref value, CursorOperation.Next);
+                (rc, _, value) = cursor.Next();
             }
             return total;
         }
@@ -4126,7 +3799,7 @@ public class LmdbMessageStore : IMessageStore
         }
     }
 
-    internal ValueTask SuccessfullyReceivedByDbiAsync(uint dbi, Guid messageId, CancellationToken cancellationToken = default)
+    internal ValueTask SuccessfullyReceivedByDbAsync(LightningDatabase db, Guid messageId, CancellationToken cancellationToken = default)
     {
         CheckDisposed();
         if (cancellationToken.IsCancellationRequested)
@@ -4137,19 +3810,9 @@ public class LmdbMessageStore : IMessageStore
             try
             {
                 BumpWriteGeneration();
-                ThrowIfError(Lmdb.mdb_txn_begin(_envHandle, IntPtr.Zero, TransactionBeginFlags.None, out var txn));
-                var txnFinalized = false;
-                try
-                {
-                    DeleteSingleKeyNative(txn, dbi, messageId);
-                    txnFinalized = true;
-                    ThrowIfError(Lmdb.mdb_txn_commit(txn));
-                }
-                finally
-                {
-                    if (!txnFinalized)
-                        Lmdb.mdb_txn_abort(txn);
-                }
+                using var txn = _environment.BeginTransaction();
+                DeleteSingleKey(txn, db, messageId);
+                ThrowIfError(txn.Commit());
             }
             finally
             {
@@ -4161,7 +3824,7 @@ public class LmdbMessageStore : IMessageStore
         return EnqueueAsyncCoalescedWrite(new PendingWriteOp
         {
             Kind = PendingWriteKind.SuccessfullyReceivedSingle,
-            Dbi = dbi,
+            Database = db,
             MessageId = messageId
         }, cancellationToken: cancellationToken);
     }
@@ -4180,26 +3843,18 @@ public class LmdbMessageStore : IMessageStore
             try
             {
                 BumpOutgoingWriteGeneration();
-                ThrowIfError(Lmdb.mdb_txn_begin(_envHandle, IntPtr.Zero, TransactionBeginFlags.None, out var txn));
-                var txnFinalized = false;
-                var cursor = IntPtr.Zero;
+                using var txn = _environment.BeginTransaction();
+                var cursor = txn.CreateValueCursor(_outgoingDb);
                 try
                 {
-                    ThrowIfError(Lmdb.mdb_cursor_open(txn, _outgoingDbi, out cursor));
                     V2MessageSerializer.EncodeMruCache mru = default;
-                    StoreOutgoingNativeCursor(cursor, in message, ref mru);
-                    Lmdb.mdb_cursor_close(cursor);
-                    cursor = IntPtr.Zero;
-                    txnFinalized = true;
-                    ThrowIfError(Lmdb.mdb_txn_commit(txn));
+                    StoreOutgoingCursor(ref cursor, in message, ref mru);
                 }
                 finally
                 {
-                    if (cursor != IntPtr.Zero)
-                        Lmdb.mdb_cursor_close(cursor);
-                    if (!txnFinalized)
-                        Lmdb.mdb_txn_abort(txn);
+                    cursor.Dispose();
                 }
+                ThrowIfError(txn.Commit());
             }
             finally
             {
@@ -4232,26 +3887,18 @@ public class LmdbMessageStore : IMessageStore
             try
             {
                 BumpOutgoingWriteGeneration();
-                ThrowIfError(Lmdb.mdb_txn_begin(_envHandle, IntPtr.Zero, TransactionBeginFlags.None, out var txn));
-                var txnFinalized = false;
-                var cursor = IntPtr.Zero;
+                using var txn = _environment.BeginTransaction();
+                var cursor = txn.CreateValueCursor(_outgoingDb);
                 try
                 {
-                    ThrowIfError(Lmdb.mdb_cursor_open(txn, _outgoingDbi, out cursor));
                     V2MessageSerializer.EncodeMruCache mru = default;
-                    StoreOutgoingBatchSpanNativeCursor(cursor, messages.Span, ref mru);
-                    Lmdb.mdb_cursor_close(cursor);
-                    cursor = IntPtr.Zero;
-                    txnFinalized = true;
-                    ThrowIfError(Lmdb.mdb_txn_commit(txn));
+                    StoreOutgoingBatchSpanCursor(ref cursor, messages.Span, ref mru);
                 }
                 finally
                 {
-                    if (cursor != IntPtr.Zero)
-                        Lmdb.mdb_cursor_close(cursor);
-                    if (!txnFinalized)
-                        Lmdb.mdb_txn_abort(txn);
+                    cursor.Dispose();
                 }
+                ThrowIfError(txn.Commit());
             }
             finally
             {
@@ -4294,26 +3941,18 @@ public class LmdbMessageStore : IMessageStore
             try
             {
                 BumpOutgoingWriteGeneration();
-                ThrowIfError(Lmdb.mdb_txn_begin(_envHandle, IntPtr.Zero, TransactionBeginFlags.None, out var txn));
-                var txnFinalized = false;
-                var cursor = IntPtr.Zero;
+                using var txn = _environment.BeginTransaction();
+                var cursor = txn.CreateValueCursor(_outgoingDb);
                 try
                 {
-                    ThrowIfError(Lmdb.mdb_cursor_open(txn, _outgoingDbi, out cursor));
                     V2MessageSerializer.EncodeMruCache mru = default;
-                    StoreOutgoingBatchSpanNativeCursor(cursor, messages, ref mru);
-                    Lmdb.mdb_cursor_close(cursor);
-                    cursor = IntPtr.Zero;
-                    txnFinalized = true;
-                    ThrowIfError(Lmdb.mdb_txn_commit(txn));
+                    StoreOutgoingBatchSpanCursor(ref cursor, messages, ref mru);
                 }
                 finally
                 {
-                    if (cursor != IntPtr.Zero)
-                        Lmdb.mdb_cursor_close(cursor);
-                    if (!txnFinalized)
-                        Lmdb.mdb_txn_abort(txn);
+                    cursor.Dispose();
                 }
+                ThrowIfError(txn.Commit());
             }
             finally
             {
@@ -4340,15 +3979,15 @@ public class LmdbMessageStore : IMessageStore
         }
     }
 
-    private void StoreOutgoingBatchSpanNativeCursor(
-        IntPtr cursorHandle,
-        ReadOnlySpan<Message> messages,
+    private void StoreOutgoingBatchSpanCursor(
+        ref LightningValueCursor cursor,
+        scoped ReadOnlySpan<Message> messages,
         ref V2MessageSerializer.EncodeMruCache mru)
     {
         if (!_useReserveSpace || _v2Serializer is null || messages.Length < 2)
         {
             for (var i = 0; i < messages.Length; i++)
-                StoreOutgoingNativeCursor(cursorHandle, in messages[i], ref mru);
+                StoreOutgoingCursor(ref cursor, in messages[i], ref mru);
             return;
         }
 
@@ -4379,20 +4018,20 @@ public class LmdbMessageStore : IMessageStore
             var runLen = runEnd - runStart;
             if (runLen >= 2)
             {
-                PutV2BatchChunkReservedNativeCursor(cursorHandle, messages.Slice(runStart, runLen), ref mru);
+                PutV2BatchChunkReservedCursor(ref cursor, messages.Slice(runStart, runLen), ref mru);
             }
             else
             {
-                StoreOutgoingNativeCursor(cursorHandle, in messages[runStart], ref mru);
+                StoreOutgoingCursor(ref cursor, in messages[runStart], ref mru);
             }
 
             iIdx = runEnd;
         }
     }
 
-    private unsafe void PutV2BatchChunkReservedNativeCursor(
-        IntPtr cursorHandle,
-        ReadOnlySpan<Message> chunk,
+    private void PutV2BatchChunkReservedCursor(
+        ref LightningValueCursor cursor,
+        scoped ReadOnlySpan<Message> chunk,
         ref V2MessageSerializer.EncodeMruCache mru)
     {
         var payloadBytes = V2MessageSerializer.GetBatchChunkPayloadSize(
@@ -4400,43 +4039,20 @@ public class LmdbMessageStore : IMessageStore
         var totalRecordSize = MessageFormatV2.BatchRecordHeaderSize + payloadBytes;
 
         var guid = chunk[0].Id.MessageIdentifier;
-        var flags = _useAppendData
-            ? CursorPutOptions.ReserveSpace | CursorPutOptions.AppendData
-            : CursorPutOptions.ReserveSpace;
+        var flags = _useAppendData ? CursorPutOptions.AppendData : CursorPutOptions.None;
 
-        MDBValue dataVal;
-        if (BitConverter.IsLittleEndian)
-        {
-            var keyVal = CreateMdbValue(16, (byte*)&guid);
-            dataVal = CreateMdbValue(totalRecordSize, null);
-            var rc = Lmdb.mdb_cursor_put(cursorHandle, ref keyVal, ref dataVal, flags);
-            if (rc == MDBResultCode.KeyExist && _useAppendData)
-            {
-                dataVal = CreateMdbValue(totalRecordSize, null);
-                rc = Lmdb.mdb_cursor_put(cursorHandle, ref keyVal, ref dataVal, CursorPutOptions.ReserveSpace);
-            }
-            ThrowIfError(rc);
-        }
-        else
-        {
-            Span<byte> id = stackalloc byte[16];
-            guid.TryWriteBytes(id);
-            fixed (byte* keyPtr = id)
-            {
-                var keyVal = CreateMdbValue(16, keyPtr);
-                dataVal = CreateMdbValue(totalRecordSize, null);
-                var rc = Lmdb.mdb_cursor_put(cursorHandle, ref keyVal, ref dataVal, flags);
-                if (rc == MDBResultCode.KeyExist && _useAppendData)
-                {
-                    dataVal = CreateMdbValue(totalRecordSize, null);
-                    rc = Lmdb.mdb_cursor_put(cursorHandle, ref keyVal, ref dataVal, CursorPutOptions.ReserveSpace);
-                }
-                ThrowIfError(rc);
-            }
-        }
+        Span<byte> idBuf = stackalloc byte[16];
+        ReadOnlySpan<byte> keyBytes = BitConverter.IsLittleEndian
+            ? MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref guid, 1))
+            : WriteGuidToSpan(guid, idBuf);
+
+        var rc = cursor.Reserve(keyBytes, totalRecordSize, out var reserved, flags);
+        if (rc == MDBResultCode.KeyExist && _useAppendData)
+            rc = cursor.Reserve(keyBytes, totalRecordSize, out reserved, CursorPutOptions.None);
+        ThrowIfError(rc);
 
         V2MessageSerializer.WriteBatchChunkToReservedSpan(
-            dataVal.AsWritableSpan(), chunk, payloadBytes, canUseTemplate, qUtf8, dUtf8);
+            reserved, chunk, payloadBytes, canUseTemplate, qUtf8, dUtf8);
         _hasBatchRecords = true;
     }
 
@@ -4464,34 +4080,22 @@ public class LmdbMessageStore : IMessageStore
         }
     }
 
-    private unsafe void StoreOutgoingNativeCursor(IntPtr cursorHandle, in Message message, ref V2MessageSerializer.EncodeMruCache mru)
+    private void StoreOutgoingCursor(ref LightningValueCursor cursor, in Message message, ref V2MessageSerializer.EncodeMruCache mru)
     {
         var guid = message.Id.MessageIdentifier;
-        if (BitConverter.IsLittleEndian)
-        {
-            var id = new ReadOnlySpan<byte>(&guid, 16);
-            if (_useReserveSpace && message.Data.Length >= _reserveSpaceThresholdBytes)
-            {
-                ThrowIfError(PutV2ReservedNativeCursor(cursorHandle, id, in message, _useAppendData, ref mru));
-                return;
-            }
+        Span<byte> idBuf = stackalloc byte[16];
+        ReadOnlySpan<byte> id = BitConverter.IsLittleEndian
+            ? MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref guid, 1))
+            : WriteGuidToSpan(guid, idBuf);
 
-            var serialized = _serializer.AsSpan(message);
-            ThrowIfError(PutNativeCursor(cursorHandle, id, serialized, _useAppendData));
-        }
-        else
+        if (_useReserveSpace && message.Data.Length >= _reserveSpaceThresholdBytes)
         {
-            Span<byte> id = stackalloc byte[16];
-            guid.TryWriteBytes(id);
-            if (_useReserveSpace && message.Data.Length >= _reserveSpaceThresholdBytes)
-            {
-                ThrowIfError(PutV2ReservedNativeCursor(cursorHandle, id, in message, _useAppendData, ref mru));
-                return;
-            }
-
-            var serialized = _serializer.AsSpan(message);
-            ThrowIfError(PutNativeCursor(cursorHandle, id, serialized, _useAppendData));
+            ThrowIfError(PutV2ReservedCursor(ref cursor, id, in message, _useAppendData, ref mru));
+            return;
         }
+
+        var serialized = _serializer.AsSpan(message);
+        ThrowIfError(PutCursor(ref cursor, id, serialized, _useAppendData));
     }
 
     private static void ThrowIfError(MDBResultCode resultCode)
@@ -4510,19 +4114,19 @@ public class LmdbMessageStore : IMessageStore
     {
         Span<byte> id = stackalloc byte[16];
         message.Id.MessageIdentifier.TryWriteBytes(id);
-        var db = GetCachedDatabase(OutgoingQueue);
-        var value = tx.Get(db, id);
-        if (_v2Serializer is not null && (value.resultCode == MDBResultCode.NotFound
-            || (value.resultCode == MDBResultCode.Success && MessageFormatV2.IsBatchRecord(value.value.AsSpan()))))
+        var db = _outgoingDb;
+        var rc = tx.Get(db, id, out var valueBuffer);
+        if (_v2Serializer is not null && (rc == MDBResultCode.NotFound
+            || (rc == MDBResultCode.Success && MessageFormatV2.IsBatchRecord(valueBuffer))))
         {
-            if (!TrySplitContainingBatchRecordNative(GetTransactionHandle(tx), GetDatabaseHandle(db), id))
+            if (!TrySplitContainingBatchRecord(tx, db, id))
                 return;
-            value = tx.Get(db, id);
+            rc = tx.Get(db, id, out valueBuffer);
         }
 
-        if (value.resultCode == MDBResultCode.NotFound)
+        if (rc == MDBResultCode.NotFound)
             return;
-        var valueBuffer = value.value.AsSpan();
+        ThrowIfError(rc);
         var msg = _serializer.ToMessage(valueBuffer);
         var attempts = message.SentAttempts;
         if (attempts >= message.MaxAttempts)
@@ -4553,7 +4157,7 @@ public class LmdbMessageStore : IMessageStore
             var newDb = GetCachedDatabase(queueName);
             if (_v2Serializer is not null)
             {
-                if (!DeleteIndividualMessageNative(GetTransactionHandle(tx), GetDatabaseHandle(original), id, checkBatchRecords: true))
+                if (!DeleteIndividualMessage(tx, original, id, checkBatchRecords: true))
                     ThrowIfError(MDBResultCode.NotFound);
             }
             else
@@ -4660,7 +4264,7 @@ public class LmdbMessageStore : IMessageStore
                         _currentWriteBatch.Event.Dispose();
                     }
 
-                    Array.Clear(_utf8DbiCache);
+                    Array.Clear(_utf8DbCache);
                     _cachedDatabases.Clear();
                     
                     //Flush due to async setup for more optimal performance

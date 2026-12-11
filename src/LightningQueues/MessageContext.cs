@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using LightningDB;
 using LightningQueues.Storage.LMDB;
 
 namespace LightningQueues;
@@ -15,7 +16,7 @@ public class MessageContext : IQueueContext
 {
     private readonly Queue _queue;
     private readonly Message _message;
-    private readonly uint _queueDbi;
+    private readonly LightningDatabase? _queueDb;
     private bool _successfullyReceived;
     private bool _deleteCommitted;
     private List<QueueAction>? _queueActions;
@@ -27,12 +28,12 @@ public class MessageContext : IQueueContext
     /// </summary>
     /// <param name="message">The message being processed.</param>
     /// <param name="queue">The queue containing the message.</param>
-    /// <param name="queueDbi">Optional cached LMDB database handle to avoid per-message queue lookups.</param>
-    internal MessageContext(in Message message, Queue queue, uint queueDbi = 0)
+    /// <param name="queueDb">Optional cached LMDB database handle to avoid per-message queue lookups.</param>
+    internal MessageContext(in Message message, Queue queue, LightningDatabase? queueDb = null)
     {
         _message = message;
         _queue = queue;
-        _queueDbi = queueDbi;
+        _queueDb = queueDb;
     }
 
     /// <summary>
@@ -53,10 +54,10 @@ public class MessageContext : IQueueContext
     public ValueTask SuccessfullyReceivedAsync(CancellationToken cancellationToken = default)
     {
         _successfullyReceived = true;
-        if (_queueActions is null && _queueDbi != 0 && _queue.Store is LmdbMessageStore lmdbStore)
+        if (_queueActions is null && _queueDb is not null && _queue.Store is LmdbMessageStore lmdbStore)
         {
             _deleteCommitted = true;
-            return lmdbStore.SuccessfullyReceivedByDbiAsync(_queueDbi, _message.Id.MessageIdentifier, cancellationToken);
+            return lmdbStore.SuccessfullyReceivedByDbAsync(_queueDb, _message.Id.MessageIdentifier, cancellationToken);
         }
 
         ((IQueueContext)this).CommitChanges();
@@ -71,8 +72,8 @@ public class MessageContext : IQueueContext
         {
             if (_successfullyReceived)
             {
-                if (_queueDbi != 0 && _queue.Store is LmdbMessageStore lmdbStore)
-                    lmdbStore.SuccessfullyReceivedByDbi(_queueDbi, _message.Id.MessageIdentifier);
+                if (_queueDb is not null && _queue.Store is LmdbMessageStore lmdbStore)
+                    lmdbStore.SuccessfullyReceivedByDb(_queueDb, _message.Id.MessageIdentifier);
                 else
                     _queue.Store.SuccessfullyReceived(_message);
                 _deleteCommitted = true;

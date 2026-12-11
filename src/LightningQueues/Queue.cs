@@ -196,7 +196,7 @@ public class Queue : IDisposable, IAsyncDisposable
         var effectiveToken = linkedSource?.Token ?? _cancelOnDispose.Token;
 
         var lmdbStore = Store as LmdbMessageStore;
-        uint cachedQueueDbi = 0;
+        LightningDB.LightningDatabase? cachedQueueDb = null;
         var pollInterval = TimeSpan.FromMilliseconds(pollIntervalInMilliseconds);
         var signal = GetOrCreateIncomingSignal(queueName);
         const int receiveBatchSize = 256;
@@ -249,8 +249,8 @@ public class Queue : IDisposable, IAsyncDisposable
 
                 if (readCount > 0)
                 {
-                    if (cachedQueueDbi == 0 && lmdbStore is not null)
-                        lmdbStore.TryGetQueueDbi(queueName, out cachedQueueDbi);
+                    if (cachedQueueDb is null && lmdbStore is not null)
+                        lmdbStore.TryGetQueueDatabase(queueName, out cachedQueueDb);
 
                     var allDeleted = true;
                     for (var i = 0; i < readCount; i++)
@@ -258,7 +258,7 @@ public class Queue : IDisposable, IAsyncDisposable
                         if (effectiveToken.IsCancellationRequested)
                             yield break;
 
-                        var ctx = new MessageContext(in batchBuffer[i], this, cachedQueueDbi);
+                        var ctx = new MessageContext(in batchBuffer[i], this, cachedQueueDb);
                         yield return ctx;
                         if (!ctx.WasDeleteCommitted)
                             allDeleted = false;
