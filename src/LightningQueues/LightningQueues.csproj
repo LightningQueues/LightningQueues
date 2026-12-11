@@ -2,7 +2,7 @@
 
   <PropertyGroup>
     <Description>LightningQueues</Description>
-    <VersionPrefix>0.6.0</VersionPrefix>
+    <VersionPrefix>0.7.0</VersionPrefix>
     <Authors>Corey Kaylor</Authors>
     <TargetFramework>net11.0</TargetFramework>
     <LangVersion>15</LangVersion>
